@@ -27,6 +27,41 @@ type Table struct {
 	Headers Headers
 }
 
+// FilterRows keeps only the rows for which fn returns true and removes the
+// others. fn is called once per row, in row order, with the value of the named
+// column. Null values are passed as nil. All columns are filtered together, so
+// the remaining rows stay aligned across columns. RowCount and the NAXIS2
+// header are updated to the number of kept rows.
+//
+// It is a no-op when column does not exist or fn is nil.
+func (t *Table) FilterRows(column string, fn func(val any) bool) {
+	if fn == nil {
+		return
+	}
+
+	idx, ok := t.colIndex[column]
+	if !ok {
+		return
+	}
+
+	src := t.Columns[idx]
+	keep := make([]bool, t.RowCount)
+	kept := 0
+	for r := range t.RowCount {
+		keep[r] = fn(src.GetAny(r))
+		if keep[r] {
+			kept++
+		}
+	}
+
+	for _, c := range t.Columns {
+		c.filter(keep, kept)
+	}
+
+	t.RowCount = kept
+	t.Headers["NAXIS2"] = strconv.Itoa(kept)
+}
+
 // ColumnMeta holds the metadata of a single table column, read from the TTYPEn,
 // TFORMn, TUNITn, TDIMn, TSCALn, TZEROn, TNULLn and TBCOLn keywords. Scale and
 // Zero are exposed for the caller to apply; column data is returned unscaled.
@@ -52,6 +87,9 @@ type Column interface {
 	// GetAny returns the value at the given 0-based row, or nil if the value
 	// is undefined (null). It panics if row is out of range.
 	GetAny(row int) any
+	// filter keeps only the rows marked true in keep, where n is the number
+	// of true values in keep.
+	filter(keep []bool, n int)
 }
 
 // TypedColumn is a column of values of type T, one value per row. Null marks
@@ -81,6 +119,28 @@ func (c *TypedColumn[T]) GetAny(row int) any {
 		return nil
 	}
 	return c.Data[row]
+}
+
+// filter keeps only the rows marked true in keep, where n is the number of
+// true values in keep.
+func (c *TypedColumn[T]) filter(keep []bool, n int) {
+	c.Data = keepRows(c.Data, keep, n)
+	if c.Null != nil {
+		c.Null = keepRows(c.Null, keep, n)
+	}
+}
+
+// keepRows returns the elements of s whose index is marked true in keep.
+// n is the number of true values in keep and is used to preallocate the result.
+func keepRows[E any](s []E, keep []bool, n int) []E {
+	out := make([]E, 0, n)
+	for r, ok := range keep {
+		if ok {
+			out = append(out, s[r])
+		}
+	}
+
+	return out
 }
 
 // BitArray holds the value of a BINTABLE bit column ('X' format): BitCount
