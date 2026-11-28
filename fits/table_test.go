@@ -1061,6 +1061,137 @@ func TestFilterRowsCalls(t *testing.T) {
 	})
 }
 
+func TestForEachRow(t *testing.T) {
+	tests := map[string]struct {
+		hdu   HDU
+		nilFn bool
+		// limit stops iteration (fn returns false) after limit calls.
+		// 0 means no early stop.
+		limit int
+		want  []rowCall
+	}{
+		"calls every row in order": {
+			hdu: binHDUExtra(12, 2, "1J,1D",
+				slices.Concat(
+					bigInt32(1),
+					bigFloat64(1.5),
+					bigInt32(2),
+					bigFloat64(2.5),
+				),
+				map[string]string{"TTYPE1": "ALPHA", "TTYPE2": "BETA"},
+			),
+			want: []rowCall{
+				{ix: 0, vals: []any{int32(1), 1.5}},
+				{ix: 1, vals: []any{int32(2), 2.5}},
+			},
+		},
+		"null values passed as nil": {
+			hdu: binHDUExtra(4, 3, "1J",
+				bigInt32(0, 5, 7),
+				map[string]string{"TNULL": "0"},
+			),
+			want: []rowCall{
+				{ix: 0, vals: []any{nil}},
+				{ix: 1, vals: []any{int32(5)}},
+				{ix: 2, vals: []any{int32(7)}},
+			},
+		},
+		"multi-value column": {
+			hdu: binHDUExtra(6, 2, "2B,1J",
+				slices.Concat(
+					[]byte{1, 2},
+					bigInt32(100),
+					[]byte{3, 4},
+					bigInt32(200),
+				),
+				nil,
+			),
+			want: []rowCall{
+				{ix: 0, vals: []any{[]uint8{1, 2}, int32(100)}},
+				{ix: 1, vals: []any{[]uint8{3, 4}, int32(200)}},
+			},
+		},
+		"string column": {
+			hdu: binHDUExtra(5, 2, "5A",
+				[]byte("ab   cd   "),
+				map[string]string{"TTYPE1": "NAME"},
+			),
+			want: []rowCall{
+				{ix: 0, vals: []any{"ab"}},
+				{ix: 1, vals: []any{"cd"}},
+			},
+		},
+		"zero rows table": {
+			hdu:  binHDUExtra(4, 0, "1J", nil, nil),
+			want: nil,
+		},
+		"zero columns table": {
+			hdu: newHDU(Headers{
+				"XTENSION": "BINTABLE", "BITPIX": "8", "NAXIS": "2",
+				"NAXIS1": "2", "NAXIS2": "2", "TFIELDS": "0", "PCOUNT": "0",
+			}, []byte{0, 0, 0, 0}),
+			want: []rowCall{
+				{ix: 0, vals: []any{}},
+				{ix: 1, vals: []any{}},
+			},
+		},
+		"stop after first row": {
+			hdu: binHDUExtra(4, 4, "1J",
+				bigInt32(1, 2, 3, 4),
+				map[string]string{"TTYPE1": "VAL"},
+			),
+			limit: 1,
+			want: []rowCall{
+				{ix: 0, vals: []any{int32(1)}},
+			},
+		},
+		"stop after second row": {
+			hdu: binHDUExtra(4, 4, "1J",
+				bigInt32(1, 2, 3, 4),
+				map[string]string{"TTYPE1": "VAL"},
+			),
+			limit: 2,
+			want: []rowCall{
+				{ix: 0, vals: []any{int32(1)}},
+				{ix: 1, vals: []any{int32(2)}},
+			},
+		},
+		"nil fn is noop": {
+			hdu: binHDUExtra(4, 4, "1J",
+				bigInt32(1, 2, 3, 4),
+				map[string]string{"TTYPE1": "VAL"},
+			),
+			nilFn: true,
+			want:  nil,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tbl, err := ToTable(tt.hdu)
+			if err != nil {
+				t.Fatalf("ToTable() error=%v", err)
+			}
+
+			var got []rowCall
+			var fn func(rowIx int, vals []any) bool
+
+			if !tt.nilFn {
+				fn = func(rowIx int, vals []any) bool {
+					got = append(got, rowCall{ix: rowIx, vals: vals})
+					return tt.limit == 0 || len(got) < tt.limit
+				}
+			}
+
+			tbl.ForEachRow(fn)
+
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("ForEachRow calls=%+v want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseDim(t *testing.T) {
 	tests := map[string]struct {
 		s       string
@@ -1379,4 +1510,10 @@ func wantColumn[T any](t *testing.T, tbl *Table, name string, want []T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("column %s=%v want %v", name, got, want)
 	}
+}
+
+// rowCall records a single fn invocation of Table.ForEachRow.
+type rowCall struct {
+	ix   int
+	vals []any
 }

@@ -62,6 +62,28 @@ func (t *Table) FilterRows(column string, fn func(val any) bool) {
 	t.Headers["NAXIS2"] = strconv.Itoa(kept)
 }
 
+// ForEachRow calls fn for each row in Table keeping rows order.
+// Passed rowIx is 0-based and vals keep columns order.
+// Null values are passed as nil.
+//
+// It is a no-op when fn is nil.
+func (t *Table) ForEachRow(fn func(rowIx int, vals []any) bool) {
+	if fn == nil {
+		return
+	}
+
+	for r := range t.RowCount {
+		vals := make([]any, len(t.Columns))
+		for i, c := range t.Columns {
+			vals[i] = c.GetAny(r)
+		}
+
+		if !fn(r, vals) {
+			return
+		}
+	}
+}
+
 // ColumnMeta holds the metadata of a single table column, read from the TTYPEn,
 // TFORMn, TUNITn, TDIMn, TSCALn, TZEROn, TNULLn and TBCOLn keywords. Scale and
 // Zero are exposed for the caller to apply; column data is returned unscaled.
