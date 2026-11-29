@@ -1,4 +1,4 @@
-[![PkgGoDev](https://pkg.go.dev/badge/github.com/michmitros/astrogo)](https://pkg.go.dev/github.com/michmitros/astrogo)
+[![PkgGoDev](https://pkg.go.dev/badge/github.com/micmitr/astrogo)](https://pkg.go.dev/github.com/micmitr/astrogo)
 
 # astrogo
 
@@ -13,5 +13,5 @@ A Go library for working with astronomical data.
 ## Installation
 
 ```bash
-go get github.com/michmitros/astrogo
+go get github.com/micmitr/astrogo
 ```

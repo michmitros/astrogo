@@ -1,11 +1,11 @@
-[![PkgGoDev](https://pkg.go.dev/badge/github.com/michmitros/astrogo/fits)](https://pkg.go.dev/github.com/michmitros/astrogo/fits)
+[![PkgGoDev](https://pkg.go.dev/badge/github.com/micmitr/astrogo/fits)](https://pkg.go.dev/github.com/micmitr/astrogo/fits)
 
 # fits
 
 The `fits` package reads files in the [FITS](https://fits.gsfc.nasa.gov/) (Flexible Image Transport System) format, the standard data format in astronomy. Currently the package supports **reading** files only.
 
 ```bash
-go get github.com/michmitros/astrogo/fits
+go get github.com/micmitr/astrogo/fits
 ```
 
 ## FITS file structure
@@ -133,7 +133,7 @@ import (
     "log"
     "os"
 
-    "github.com/michmitros/astrogo/fits"
+    "github.com/micmitr/astrogo/fits"
 )
 
 func main() {

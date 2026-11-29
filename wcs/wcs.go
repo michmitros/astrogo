@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/michmitros/astrogo/fits"
+	"github.com/micmitr/astrogo/fits"
 )
 
 const (

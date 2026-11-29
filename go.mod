@@ -1,3 +1,3 @@
-module github.com/michmitros/astrogo
+module github.com/micmitr/astrogo
 
-go 1.27.3
+go 1.27
