@@ -1,404 +1,446 @@
 package fits
 
 import (
+	"encoding/binary"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 )
 
-func TestGetColumn(t *testing.T) {
-	rows := slices.Concat(bigInt32(1), bigFloat64(3.0), bigInt32(2), bigFloat64(4.0))
-	tbl, _ := ToTable(binHDUExtra(12, 2, "1J,1D", rows,
-		map[string]string{"TTYPE1": "ALPHA", "TTYPE2": "BETA"}))
+func TestToTable(t *testing.T) {
+	tests := map[string]struct {
+		hdu      HDU
+		wantRows int
+		wantCols map[string][]any
+	}{
+		"string column with trailing spaces trimmed": {
+			hdu: asciiTableHDU(8, 2, []asciiCol{
+				{form: "A5", bcol: 1, values: []string{"ab   ", "  cd "}},
+				{form: "I3", bcol: 6, values: []string{" 42", "-7 "}},
+			}, Headers{"TTYPE1": "NAME", "TTYPE2": "VAL"}),
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"NAME": {"ab", "  cd"},
+				"VAL":  {int64(42), int64(-7)},
+			},
+		},
+		"int column with TNULL, blank and invalid fields": {
+			hdu: asciiTableHDU(5, 5, []asciiCol{
+				{form: "I5", bcol: 1, values: []string{
+					"  42 ", "     ", "  -7 ", "  99 ", "  1x ",
+				}},
+			}, Headers{"TTYPE1": "VAL", "TNULL1": "99"}),
+			wantRows: 5,
+			wantCols: map[string][]any{
+				"VAL": {int64(42), nil, int64(-7), nil, nil},
+			},
+		},
+		"float columns with blank, invalid and D exponent": {
+			hdu: asciiTableHDU(20, 3, []asciiCol{
+				{form: "E8", bcol: 1, values: []string{" 1.5E+03", "        ", "  -2E+00"}},
+				{form: "D8", bcol: 9, values: []string{" 2.5D-01", " 1.0D+00", "   nope "}},
+				{form: "F4", bcol: 17, values: []string{"-1.0", "  3.", "abc "}},
+			}, Headers{"TTYPE1": "EXP", "TTYPE2": "DBL", "TTYPE3": "F"}),
+			wantRows: 3,
+			wantCols: map[string][]any{
+				"EXP": {1500.0, math.NaN(), -2.0},
+				"DBL": {0.25, 1.0, math.NaN()},
+				"F":   {-1.0, 3.0, math.NaN()},
+			},
+		},
+		"TSCAL and TZERO are applied": {
+			hdu: asciiTableHDU(4, 1, []asciiCol{
+				{form: "I4", bcol: 1, values: []string{"  12"}},
+			}, Headers{"TTYPE1": "VAL", "TSCAL1": "2", "TZERO1": "10"}),
+			wantRows: 1,
+			wantCols: map[string][]any{
+				"VAL": {34.0},
+			},
+		},
+		"integer TZERO keeps integers and null is not scaled": {
+			hdu: asciiTableHDU(4, 2, []asciiCol{
+				{form: "I4", bcol: 1, values: []string{"  12", "  -1"}},
+			}, Headers{"TTYPE1": "VAL", "TZERO1": "100", "TNULL1": "-1"}),
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"VAL": {int64(112), nil},
+			},
+		},
+		"float scaling": {
+			hdu: asciiTableHDU(6, 1, []asciiCol{
+				{form: "F6.1", bcol: 1, values: []string{"  1.5 "}},
+			}, Headers{"TTYPE1": "F", "TSCAL1": "2", "TZERO1": "1"}),
+			wantRows: 1,
+			wantCols: map[string][]any{"F": {4.0}},
+		},
+		"implied decimal point": {
+			hdu: asciiTableHDU(14, 2, []asciiCol{
+				{form: "F5.2", bcol: 1, values: []string{"12345", "   -5"}},
+				{form: "E9.2", bcol: 6, values: []string{"  12345E1", "  1.5E+1"}},
+			}, Headers{"TTYPE1": "F", "TTYPE2": "E"}),
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"F": {123.45, -0.05},
+				"E": {1234.5, 15.0},
+			},
+		},
+		"non FITS floats are NaN": {
+			hdu: asciiTableHDU(4, 5, []asciiCol{
+				{form: "F4.1", bcol: 1, values: []string{"inf ", "nan ", "0x1p", "1 .5", " 1E "}},
+			}, Headers{"TTYPE1": "F"}),
+			wantRows: 5,
+			wantCols: map[string][]any{
+				"F": {math.NaN(), math.NaN(), math.NaN(), math.NaN(), math.NaN()},
+			},
+		},
+		"text TNULL for float, integer and string": {
+			hdu: asciiTableHDU(14, 2, []asciiCol{
+				{form: "F6.1", bcol: 1, values: []string{"-999.0", "   1.5"}},
+				{form: "I4", bcol: 7, values: []string{"----", "   3"}},
+				{form: "A4", bcol: 11, values: []string{"none", "abcd"}},
+			}, Headers{
+				"TTYPE1": "F", "TTYPE2": "I", "TTYPE3": "S",
+				"TNULL1": "-999.0", "TNULL2": "----", "TNULL3": "none",
+			}),
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"F": {math.NaN(), 1.5},
+				"I": {nil, int64(3)},
+				"S": {nil, "abcd"},
+			},
+		},
+		"missing or blank TTYPE falls back to COLn": {
+			hdu: asciiTableHDU(6, 1, []asciiCol{
+				{form: "I3", bcol: 1, values: []string{"  1"}},
+				{form: "I3", bcol: 4, values: []string{"  2"}},
+			}, Headers{"TTYPE1": "ID", "TTYPE2": "  "}),
+			wantRows: 1,
+			wantCols: map[string][]any{
+				"ID":   {int64(1)},
+				"COL2": {int64(2)},
+			},
+		},
+		"zero rows": {
+			hdu: asciiTableHDU(
+				4,
+				0,
+				[]asciiCol{{form: "I4", bcol: 1}}, Headers{"TTYPE1": "VAL"},
+			),
+			wantRows: 0,
+			wantCols: map[string][]any{
+				"VAL": {},
+			},
+		},
+		"no columns": {
+			hdu:      asciiTableHDU(4, 2, nil, nil),
+			wantRows: 2,
+			wantCols: map[string][]any{},
+		},
+	}
 
-	t.Run("get int32", func(t *testing.T) {
-		data, err := GetColumn[int32](tbl, "ALPHA")
-		if err != nil || !slices.Equal(data, []int32{1, 2}) {
-			t.Errorf("GetColumn ALPHA: err=%v data=%v", err, data)
-		}
-	})
-	t.Run("get float64", func(t *testing.T) {
-		data, err := GetColumn[float64](tbl, "BETA")
-		if err != nil || !slices.Equal(data, []float64{3.0, 4.0}) {
-			t.Errorf("GetColumn BETA: err=%v data=%v", err, data)
-		}
-	})
-	t.Run("missing", func(t *testing.T) {
-		if _, err := GetColumn[int32](tbl, "NOPE"); err == nil {
-			t.Error("should error")
-		}
-	})
-	t.Run("wrong type", func(t *testing.T) {
-		if _, err := GetColumn[float64](tbl, "ALPHA"); err == nil {
-			t.Error("should error")
-		}
-	})
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tbl, err := ToTable(tt.hdu)
+			if err != nil {
+				t.Fatalf("ToTable() error=%v", err)
+			}
+
+			if tbl.RowCount != tt.wantRows {
+				t.Errorf("RowCount=%d want %d", tbl.RowCount, tt.wantRows)
+			}
+
+			if len(tbl.Data) != len(tt.wantCols) {
+				t.Errorf("columns=%d want %d", len(tbl.Data), len(tt.wantCols))
+			}
+
+			for col, want := range tt.wantCols {
+				wantAnyColumn(t, tbl, col, want)
+			}
+		})
+	}
 }
 
-func TestFilterRows(t *testing.T) {
+func TestToBinTable(t *testing.T) {
 	tests := map[string]struct {
-		hdu    HDU
-		column string
-		fn     func(val any) bool
-		check  func(t *testing.T, tbl *Table)
+		hdu      HDU
+		wantRows int
+		wantCols map[string][]any
 	}{
-		// basic filtering
-		"keeps rows where fn returns true": {
-			hdu: binHDUExtra(4, 4, "1J",
-				bigInt32(1, 2, 3, 4),
-				map[string]string{"TTYPE1": "VAL"},
+		"unsigned byte and int16 with TNULL": {
+			hdu: binTableHDU(3, []binCol{
+				{form: "B", width: 1, cells: [][]byte{
+					{1}, {255}, {7},
+				}},
+				{form: "I", width: 2, cells: [][]byte{
+					{0xFF, 0xFE}, {0, 5}, {0x80, 0},
+				}},
+			}, nil, Headers{"TTYPE1": "B", "TTYPE2": "I", "TNULL1": "255"}),
+			wantRows: 3,
+			wantCols: map[string][]any{
+				"B": {int64(1), nil, int64(7)},
+				"I": {int64(-2), int64(5), int64(-32768)},
+			},
+		},
+		"int32 and int64 with TNULL": {
+			hdu: binTableHDU(2, []binCol{
+				{form: "J", width: 4, cells: [][]byte{
+					{0, 0, 0, 1},
+					{0xFF, 0xFF, 0xFF, 0xFF},
+				}},
+				{form: "K", width: 8, cells: [][]byte{
+					{0, 0, 0, 0, 0, 0, 0, 5},
+					{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+				}},
+			}, nil, Headers{"TTYPE1": "J", "TTYPE2": "K", "TNULL1": "-1"}),
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"J": {int64(1), nil},
+				"K": {int64(5), int64(-1)},
+			},
+		},
+		"float columns keep NaN": {
+			hdu: binTableHDU(2, []binCol{
+				{form: "E", width: 4, cells: [][]byte{
+					bits32(1.5),
+					bits32(float32(math.NaN())),
+				}},
+				{form: "D", width: 8, cells: [][]byte{bits64(-2.25), bits64(math.NaN())}},
+			}, nil, Headers{"TTYPE1": "E", "TTYPE2": "D"}),
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"E": {float64(1.5), math.NaN()},
+				"D": {-2.25, math.NaN()},
+			},
+		},
+		"complex columns": {
+			hdu: binTableHDU(1, []binCol{
+				{form: "C", width: 8, cells: [][]byte{append(bits32(1), bits32(-2)...)}},
+				{form: "M", width: 16, cells: [][]byte{append(bits64(3), bits64(4)...)}},
+			}, nil, Headers{"TTYPE1": "C", "TTYPE2": "M"}),
+			wantRows: 1,
+			wantCols: map[string][]any{
+				"C": {complex(1.0, -2.0)},
+				"M": {complex(3.0, 4.0)},
+			},
+		},
+		"logical columns with and without repeat count": {
+			hdu: binTableHDU(3, []binCol{
+				{form: "L", width: 1, cells: [][]byte{{'T'}, {'F'}, {0}}},
+				{form: "2L", width: 2, cells: [][]byte{{'T', 'F'}, {0, 'T'}, {'F', 'F'}}},
+			}, nil, Headers{"TTYPE1": "L", "TTYPE2": "LA"}),
+			wantRows: 3,
+			wantCols: map[string][]any{
+				"L":  {true, false, nil},
+				"LA": {[]any{true, false}, []any{nil, true}, []any{false, false}},
+			},
+		},
+		"character column with trailing spaces trimmed": {
+			hdu: binTableHDU(2, []binCol{
+				{form: "5A", width: 5, cells: [][]byte{[]byte("ab   "), []byte("  cd ")}},
+			}, nil, Headers{"TTYPE1": "NAME"}),
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"NAME": {"ab", "  cd"},
+			},
+		},
+		"bit column": {
+			hdu: binTableHDU(1, []binCol{
+				{form: "12X", width: 2, cells: [][]byte{{0xA0, 0x0F}}},
+			}, nil, Headers{"TTYPE1": "FLAGS"}),
+			wantRows: 1,
+			wantCols: map[string][]any{
+				"FLAGS": {BitArray{BitCount: 12, Bytes: []byte{0xA0, 0x0F}}},
+			},
+		},
+		"repeated integer column with TDIM and TNULL": {
+			hdu: binTableHDU(2, []binCol{
+				{form: "2J", width: 8, cells: [][]byte{
+					{0, 0, 0, 1, 0, 0, 0, 2},
+					{0, 0, 0, 3, 0, 0, 0, 9},
+				}},
+			},
+				nil, Headers{"TTYPE1": "PAIR", "TDIM1": "(2)", "TNULL1": "9"},
 			),
-			column: "VAL",
-			fn:     func(val any) bool { return val.(int32) > 2 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				wantColumn(t, tbl, "VAL", []int32{3, 4})
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"PAIR": {[]any{int64(1), int64(2)}, []any{int64(3), nil}},
 			},
 		},
-		"removes rows where fn returns false": {
-			hdu: binHDUExtra(4, 4, "1J",
-				bigInt32(1, 2, 3, 4),
-				map[string]string{"TTYPE1": "VAL"},
+		"heap column with P descriptors": {
+			hdu: binTableHDU(2, []binCol{
+				{form: "1PI(2)", width: 8, cells: [][]byte{
+					{0, 0, 0, 2, 0, 0, 0, 0},
+					{0, 0, 0, 1, 0, 0, 0, 4},
+				}},
+			},
+				[]byte{0, 1, 0xFF, 0xFF, 0, 7},
+				Headers{"TTYPE1": "VAR"},
 			),
-			column: "VAL",
-			fn:     func(val any) bool { return val.(int32)%2 == 0 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				wantColumn(t, tbl, "VAL", []int32{2, 4})
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"VAR": {[]any{int64(1), int64(-1)}, []any{int64(7)}},
 			},
 		},
-		"all rows kept when fn always true": {
-			hdu: binHDUExtra(4, 4, "1J",
-				bigInt32(1, 2, 3, 4),
-				map[string]string{"TTYPE1": "VAL"},
+		"heap integer elements with TNULL": {
+			hdu: binTableHDU(
+				1, []binCol{
+					{form: "1PJ", width: 8, cells: [][]byte{{0, 0, 0, 2, 0, 0, 0, 0}}},
+				},
+				[]byte{0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF},
+				Headers{"TTYPE1": "VAR", "TNULL1": "-1"},
 			),
-			column: "VAL",
-			fn:     func(val any) bool { return true },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 4)
-				wantColumn(t, tbl, "VAL", []int32{1, 2, 3, 4})
+			wantRows: 1,
+			wantCols: map[string][]any{
+				"VAR": {[]any{int64(1), nil}},
 			},
 		},
-		"all rows removed when fn always false": {
-			hdu: binHDUExtra(4, 4, "1J",
-				bigInt32(1, 2, 3, 4),
-				map[string]string{"TTYPE1": "VAL"},
+		"heap column with Q descriptors": {
+			hdu: binTableHDU(1,
+				[]binCol{
+					{form: "1QD", width: 16, cells: [][]byte{{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}}},
+				},
+				bits64(0.25),
+				Headers{"TTYPE1": "VAR"},
 			),
-			column: "VAL",
-			fn:     func(val any) bool { return false },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 0)
-				wantColumn(t, tbl, "VAL", []int32{})
+			wantRows: 1,
+			wantCols: map[string][]any{
+				"VAR": {[]any{0.25}},
 			},
 		},
-		"keeps relative order": {
-			hdu: binHDUExtra(4, 5, "1J",
-				bigInt32(5, 1, 4, 2, 3),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return val.(int32) >= 2 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 4)
-				wantColumn(t, tbl, "VAL", []int32{5, 4, 2, 3})
+		"THEAP leaves a gap before the heap": {
+			hdu: binTableHDU(1, []binCol{
+				{form: "1PJ", width: 8, cells: [][]byte{{0, 0, 0, 1, 0, 0, 0, 0}}},
+			}, append(make([]byte, 4), 0, 0, 0, 9), Headers{"TTYPE1": "VAR", "THEAP": "12"}),
+			wantRows: 1,
+			wantCols: map[string][]any{
+				"VAR": {[]any{int64(9)}},
 			},
 		},
-		"zero rows table": {
-			hdu: binHDUExtra(4, 0, "1J",
-				nil,
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return false },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 0)
+		"unsigned integer convention": {
+			hdu: binTableHDU(2, []binCol{
+				{form: "I", width: 2, cells: [][]byte{{0x80, 0}, {0x7F, 0xFF}}},
+				{form: "K", width: 8, cells: [][]byte{
+					{0x80, 0, 0, 0, 0, 0, 0, 0}, {0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+				}},
+				{form: "B", width: 1, cells: [][]byte{{0}, {255}}},
+			}, nil, Headers{
+				"TTYPE1": "U16", "TZERO1": "32768",
+				"TTYPE2": "U64", "TZERO2": "9223372036854775808",
+				"TTYPE3": "S8", "TZERO3": "-128",
+			}),
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"U16": {int64(0), int64(65535)},
+				"U64": {uint64(0), uint64(math.MaxUint64)},
+				"S8":  {int64(-128), int64(127)},
 			},
 		},
-		// multiple columns
-		"all columns keep row alignment": {
-			hdu: binHDUExtra(12, 3, "1J,1D",
-				slices.Concat(
-					bigInt32(1),
-					bigFloat64(10.0),
-					bigInt32(2),
-					bigFloat64(20.0),
-					bigInt32(3),
-					bigFloat64(30.0),
-				),
-				map[string]string{"TTYPE1": "ALPHA", "TTYPE2": "BETA"}),
-			column: "ALPHA",
-			fn:     func(val any) bool { return val.(int32) > 1 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				wantColumn(t, tbl, "ALPHA", []int32{2, 3})
-				wantColumn(t, tbl, "BETA", []float64{20.0, 30.0})
+		"TSCAL and TZERO on floats, ints, complex and heap": {
+			hdu: binTableHDU(1, []binCol{
+				{form: "J", width: 4, cells: [][]byte{{0, 0, 0, 10}}},
+				{form: "E", width: 4, cells: [][]byte{bits32(1.5)}},
+				{form: "C", width: 8, cells: [][]byte{append(bits32(1), bits32(2)...)}},
+				{form: "1PI", width: 8, cells: [][]byte{{0, 0, 0, 2, 0, 0, 0, 0}}},
+				{form: "A", width: 1, cells: [][]byte{{'x'}}},
+			}, []byte{0, 1, 0, 2}, Headers{
+				"TTYPE1": "J", "TSCAL1": "0.5", "TZERO1": "1",
+				"TTYPE2": "E", "TSCAL2": "2",
+				"TTYPE3": "C", "TSCAL3": "2", "TZERO3": "1",
+				"TTYPE4": "P", "TZERO4": "10",
+				"TTYPE5": "A", "TSCAL5": "oops",
+			}),
+			wantRows: 1,
+			wantCols: map[string][]any{
+				"J": {6.0},
+				"E": {3.0},
+				"C": {complex(3.0, 4.0)},
+				"P": {[]any{int64(11), int64(12)}},
+				"A": {"x"},
 			},
 		},
-		"multi-value column moves with row": {
-			hdu: binHDUExtra(6, 3, "2B,1J",
-				slices.Concat(
-					[]byte{1, 2},
-					bigInt32(100),
-					[]byte{3, 4},
-					bigInt32(200),
-					[]byte{5, 6},
-					bigInt32(300),
-				),
-				map[string]string{"TTYPE1": "VEC", "TTYPE2": "ID"}),
-			column: "ID",
-			fn:     func(val any) bool { return val.(int32) >= 200 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				wantColumn(t, tbl, "ID", []int32{200, 300})
-				vec := tbl.Columns[0].(*TypedColumn[[]uint8]).Data
-				if len(vec) != 2 || !slices.Equal(vec[0], []uint8{3, 4}) || !slices.Equal(vec[1], []uint8{5, 6}) {
-					t.Errorf("VEC=%v", vec)
-				}
+		"TNULL is compared on raw values": {
+			hdu: binTableHDU(2, []binCol{
+				{form: "J", width: 4, cells: [][]byte{{0, 0, 0, 5}, {0, 0, 0, 6}}},
+			}, nil, Headers{"TTYPE1": "J", "TNULL1": "5", "TZERO1": "5"}),
+			wantRows: 2,
+			wantCols: map[string][]any{"J": {nil, int64(11)}},
+		},
+		"invalid TNULL is ignored for float columns": {
+			hdu: binTableHDU(1, []binCol{
+				{form: "E", width: 4, cells: [][]byte{bits32(1)}},
+			}, nil, Headers{"TTYPE1": "E", "TNULL1": "abc"}),
+			wantRows: 1,
+			wantCols: map[string][]any{"E": {1.0}},
+		},
+		"strings stop at NUL": {
+			hdu: binTableHDU(1, []binCol{
+				{form: "6A", width: 6, cells: [][]byte{{'a', 'b', 0, 'x', 'y', ' '}}},
+			}, nil, Headers{"TTYPE1": "S"}),
+			wantRows: 1,
+			wantCols: map[string][]any{"S": {"ab"}},
+		},
+		"array of strings rAw": {
+			hdu: binTableHDU(1, []binCol{
+				{form: "6A3", width: 6, cells: [][]byte{[]byte("ab cde")}},
+			}, nil, Headers{"TTYPE1": "S", "TDIM1": "(3,2)"}),
+			wantRows: 1,
+			wantCols: map[string][]any{"S": {[]any{"ab", "cde"}}},
+		},
+		"zero repeat count": {
+			hdu: binTableHDU(2, []binCol{
+				{form: "0J", width: 0},
+				{form: "1J", width: 4, cells: [][]byte{{0, 0, 0, 1}, {0, 0, 0, 2}}},
+				{form: "0A", width: 0},
+				{form: "0X", width: 0},
+				{form: "0PJ", width: 0},
+			}, nil, Headers{
+				"TTYPE1": "Z", "TTYPE2": "V", "TTYPE3": "S", "TTYPE4": "B", "TTYPE5": "P",
+			}),
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"Z": {[]any{}, []any{}},
+				"V": {int64(1), int64(2)},
+				"S": {"", ""},
+				"B": {BitArray{Bytes: []byte{}}, BitArray{Bytes: []byte{}}},
+				"P": {[]any{}, []any{}},
 			},
 		},
-		"string column keeps row alignment": {
-			hdu: binHDUExtra(
-				5,
-				3,
-				"5A",
-				[]byte("abc  de   fgh  "),
-				map[string]string{"TTYPE1": "NAME"},
-			),
-			column: "NAME",
-			fn:     func(val any) bool { return val.(string) != "de" },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				wantColumn(t, tbl, "NAME", []string{"abc", "fgh"})
+		"heap strings, bits and complex": {
+			hdu: binTableHDU(2, []binCol{
+				{form: "1PA", width: 8, cells: [][]byte{
+					{0, 0, 0, 3, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 3},
+				}},
+				{form: "1PX", width: 8, cells: [][]byte{
+					{0, 0, 0, 10, 0, 0, 0, 3}, {0, 0, 0, 0, 0, 0, 0, 0},
+				}},
+				{form: "1PC", width: 8, cells: [][]byte{
+					{0, 0, 0, 1, 0, 0, 0, 5}, {0, 0, 0, 0, 0, 0, 0, 0},
+				}},
+			}, append(append([]byte("ab "), 0xA0, 0xC0), append(bits32(1), bits32(-1)...)...),
+				Headers{"TTYPE1": "S", "TTYPE2": "X", "TTYPE3": "C"}),
+			wantRows: 2,
+			wantCols: map[string][]any{
+				"S": {"ab", ""},
+				"X": {BitArray{BitCount: 10, Bytes: []byte{0xA0, 0xC0}}, BitArray{Bytes: []byte{}}},
+				"C": {[]any{complex(1.0, -1.0)}, []any{}},
 			},
 		},
-		"bit array column keeps row alignment": {
-			hdu: binHDUExtra(
-				1,
-				2,
-				"5X",
-				[]byte{0b10100000, 0b01000000},
-				map[string]string{"TTYPE1": "FLAGS"},
-			),
-			column: "FLAGS",
-			fn:     func(val any) bool { return val.(BitArray).Bytes[0]&0x80 != 0 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 1)
-				c := tbl.Columns[0].(*TypedColumn[BitArray]).Data
-				if len(c) != 1 || c[0].BitCount != 5 || c[0].Bytes[0] != 0b10100000 {
-					t.Errorf("FLAGS=%+v", c)
-				}
-			},
+		"unused invalid THEAP is ignored": {
+			hdu: binTableHDU(1, []binCol{
+				{form: "1J", width: 4, cells: [][]byte{{0, 0, 0, 1}}},
+			}, nil, Headers{"TTYPE1": "V", "THEAP": "x"}),
+			wantRows: 1,
+			wantCols: map[string][]any{"V": {int64(1)}},
 		},
-		"variable-length column keeps row alignment": {
-			hdu: namedHDU(binVarHDU(
-				1,
-				false,
-				'B',
-				[][]byte{{10, 20, 30}, {40}, {50, 60}},
-			), "VEC"),
-			column: "VEC",
-			fn:     func(val any) bool { return len(val.([]uint8)) > 1 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				vec := tbl.Columns[0].(*TypedColumn[[]uint8]).Data
-				if len(vec) != 2 || !slices.Equal(vec[0], []uint8{10, 20, 30}) || !slices.Equal(vec[1], []uint8{50, 60}) {
-					t.Errorf("VEC=%v", vec)
-				}
-			},
-		},
-		"duplicate column name uses last column": {
-			hdu: binHDUExtra(8, 3, "1J,1J",
-				slices.Concat(bigInt32(1, 10), bigInt32(2, 20), bigInt32(3, 30)),
-				map[string]string{"TTYPE1": "X", "TTYPE2": "X"}),
-			column: "X",
-			fn:     func(val any) bool { return val.(int32) > 15 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				wantColumn(t, tbl, "X", []int32{20, 30})
-				first := tbl.Columns[0].(*TypedColumn[int32]).Data
-				if !slices.Equal(first, []int32{2, 3}) {
-					t.Errorf("first column=%v", first)
-				}
-			},
-		},
-		// null values
-		"ascii null passed to fn as nil": {
-			hdu: asciiTableHDUExtra(5, 3, []asciiColSpec{
-				{form: "I5", bcol: 1, values: []string{"  42 ", "     ", "  0  "}},
-			}, map[int]map[string]string{1: {"TTYPE": "VAL"}}),
-			column: "VAL",
-			fn:     func(val any) bool { return val == nil },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 1)
-				c := tbl.Columns[0].(*TypedColumn[int64])
-				if len(c.Null) != 1 || !c.Null[0] {
-					t.Errorf("Null=%v want [true]", c.Null)
-				}
-			},
-		},
-		"binary TNULL removed when fn rejects nil": {
-			hdu: binHDUExtra(
-				1,
-				3,
-				"1B",
-				[]byte{99, 42, 99},
-				map[string]string{"TNULL": "99", "TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return val != nil },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 1)
-				wantColumn(t, tbl, "VAL", []uint8{42})
-			},
-		},
-		"NaN float removed when fn rejects nil": {
-			hdu: binHDUExtra(4, 3, "1E",
-				bigFloat32(1.0, float32(math.NaN()), -2.0),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return val != nil && val.(float32) > 0 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 1)
-				wantColumn(t, tbl, "VAL", []float32{1.0})
-			},
-		},
-		"fn keeps only null rows": {
-			hdu: binHDUExtra(8, 3, "1D",
-				bigFloat64(math.NaN(), 42.0, math.NaN()),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return val == nil },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				c := tbl.Columns[0].(*TypedColumn[float64])
-				if len(c.Null) != 2 || !c.Null[0] || !c.Null[1] {
-					t.Errorf("Null=%v want [true true]", c.Null)
-				}
-			},
-		},
-		"null flags move with rows": {
-			hdu: binHDUExtra(4, 3, "1J",
-				bigInt32(0, 5, 7),
-				map[string]string{"TNULL": "0", "TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return val == nil || val.(int32) == 7 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				c := tbl.Columns[0].(*TypedColumn[int32])
-				if len(c.Null) != 2 || !c.Null[0] || c.Null[1] || c.Data[1] != 7 {
-					t.Errorf("Null=%v Data=%v", c.Null, c.Data)
-				}
-			},
-		},
-		"column without Null keeps all rows": {
-			hdu: binHDUExtra(5, 2, "5A",
-				[]byte("ab   cd   "),
-				map[string]string{"TTYPE1": "NAME"},
-			),
-			column: "NAME",
-			fn:     func(val any) bool { return val != nil },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				wantColumn(t, tbl, "NAME", []string{"ab", "cd"})
-			},
-		},
-		// column types
-		"ascii int column": {
-			hdu: asciiTableHDUExtra(5, 3,
-				[]asciiColSpec{{form: "I5", bcol: 1, values: []string{"  42 ", "  -7 ", "  0  "}}},
-				map[int]map[string]string{1: {"TTYPE": "VAL"}},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return val.(int64) > 0 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 1)
-				wantColumn(t, tbl, "VAL", []int64{42})
-			},
-		},
-		"int16 column": {
-			hdu: binHDUExtra(2, 3, "1I",
-				bigInt16(1, 2, 3),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return val.(int16) != 2 },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				wantColumn(t, tbl, "VAL", []int16{1, 3})
-			},
-		},
-		"bool column": {
-			hdu: binHDUExtra(1, 3, "1L",
-				[]byte{'T', 'F', 'T'},
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return val.(bool) },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
-				wantColumn(t, tbl, "VAL", []bool{true, true})
-			},
-		},
-		// single row
-		"single row kept": {
-			hdu: binHDUExtra(4, 1, "1J",
-				bigInt32(9),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return true },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 1)
-				wantColumn(t, tbl, "VAL", []int32{9})
-			},
-		},
-		"single row removed": {
-			hdu: binHDUExtra(4, 1, "1J",
-				bigInt32(9),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     func(val any) bool { return false },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 0)
-			},
-		},
-		// no-op
-		"nil fn is noop": {
-			hdu: binHDUExtra(4, 4, "1J",
-				bigInt32(1, 2, 3, 4),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			column: "VAL",
-			fn:     nil,
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 4)
-				wantColumn(t, tbl, "VAL", []int32{1, 2, 3, 4})
-			},
-		},
-		"missing column is noop": {
-			hdu: binHDUExtra(4, 4, "1J",
-				bigInt32(1, 2, 3, 4),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			column: "NOPE",
-			fn:     func(val any) bool { return false },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 4)
-				wantColumn(t, tbl, "VAL", []int32{1, 2, 3, 4})
-			},
-		},
-		"empty column name is noop": {
-			hdu:    binHDUExtra(4, 2, "1J", bigInt32(1, 2), nil),
-			column: "",
-			fn:     func(val any) bool { return false },
-			check: func(t *testing.T, tbl *Table) {
-				wantRowCount(t, tbl, 2)
+		"zero rows": {
+			hdu:      binTableHDU(0, []binCol{{form: "1J", width: 4}}, nil, Headers{"TTYPE1": "VAL"}),
+			wantRows: 0,
+			wantCols: map[string][]any{
+				"VAL": {},
 			},
 		},
 	}
@@ -410,267 +452,403 @@ func TestFilterRows(t *testing.T) {
 				t.Fatalf("ToTable() error=%v", err)
 			}
 
-			tbl.FilterRows(tt.column, tt.fn)
-			if tt.check != nil {
-				tt.check(t, tbl)
+			if tbl.Type != ExtBinTable {
+				t.Errorf("Type=%q want %q", tbl.Type, ExtBinTable)
+			}
+
+			if tbl.RowCount != tt.wantRows {
+				t.Errorf("RowCount=%d want %d", tbl.RowCount, tt.wantRows)
+			}
+
+			if len(tbl.Data) != len(tt.wantCols) {
+				t.Errorf("columns=%d want %d", len(tbl.Data), len(tt.wantCols))
+			}
+
+			for col, want := range tt.wantCols {
+				wantAnyColumn(t, tbl, col, want)
 			}
 		})
 	}
 }
 
-func TestFilterRowsCalls(t *testing.T) {
-	t.Run("fn called once per row in order", func(t *testing.T) {
-		tbl, err := ToTable(binHDUExtra(4, 4, "1J",
-			bigInt32(1, 2, 3, 4),
-			map[string]string{"TTYPE1": "VAL"},
-		))
-		if err != nil {
-			t.Fatal(err)
-		}
+func TestToBinTableErrors(t *testing.T) {
+	base := func() HDU {
+		return binTableHDU(2, []binCol{
+			{form: "1J", width: 4, cells: [][]byte{{0, 0, 0, 1}, {0, 0, 0, 2}}},
+			{form: "1D", width: 8, cells: [][]byte{bits64(1), bits64(2)}},
+		}, nil, Headers{"TTYPE1": "A", "TTYPE2": "B"})
+	}
 
-		var seen []any
-		tbl.FilterRows("VAL", func(val any) bool {
-			seen = append(seen, val)
-			return true
-		})
+	// heapBase has a variable-length column, so THEAP is validated.
+	heapBase := func() HDU {
+		return binTableHDU(1, []binCol{
+			{form: "1PJ", width: 8, cells: [][]byte{{0, 0, 0, 1, 0, 0, 0, 0}}},
+		}, []byte{0, 0, 0, 1}, Headers{"TTYPE1": "A"})
+	}
 
-		if !slices.Equal(seen, []any{int32(1), int32(2), int32(3), int32(4)}) {
-			t.Errorf("fn values=%v", seen)
-		}
-	})
-
-	t.Run("fn reads only the given column", func(t *testing.T) {
-		tbl, err := ToTable(binHDUExtra(12, 2, "1J,1D",
-			slices.Concat(
-				bigInt32(1),
-				bigFloat64(3.0),
-				bigInt32(2),
-				bigFloat64(4.0),
-			),
-			map[string]string{"TTYPE1": "ALPHA", "TTYPE2": "BETA"}))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		var seen []any
-		tbl.FilterRows("ALPHA", func(val any) bool {
-			seen = append(seen, val)
-			return true
-		})
-
-		if !slices.Equal(seen, []any{int32(1), int32(2)}) {
-			t.Errorf("fn values=%v", seen)
-		}
-	})
-
-	t.Run("sequential calls equal conjunction", func(t *testing.T) {
-		newTbl := func() *Table {
-			tbl, err := ToTable(binHDUExtra(4, 6, "1J",
-				bigInt32(1, 2, 3, 4, 5, 6),
-				map[string]string{"TTYPE1": "VAL"},
-			))
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			return tbl
-		}
-		isEven := func(val any) bool { return val.(int32)%2 == 0 }
-		greaterThan2 := func(val any) bool { return val.(int32) > 2 }
-
-		seq := newTbl()
-		seq.FilterRows("VAL", isEven)
-		seq.FilterRows("VAL", greaterThan2)
-
-		both := newTbl()
-		both.FilterRows("VAL", func(val any) bool { return isEven(val) && greaterThan2(val) })
-
-		wantRowCount(t, seq, 2)
-		wantColumn(t, seq, "VAL", []int32{4, 6})
-		wantRowCount(t, both, 2)
-		wantColumn(t, both, "VAL", []int32{4, 6})
-	})
-}
-
-func TestForEachRow(t *testing.T) {
-	tests := map[string]struct {
-		hdu   HDU
-		nilFn bool
-		// limit stops iteration (fn returns false) after limit calls.
-		// 0 means no early stop.
-		limit int
-		want  []rowCall
-	}{
-		"calls every row in order": {
-			hdu: binHDUExtra(12, 2, "1J,1D",
-				slices.Concat(
-					bigInt32(1),
-					bigFloat64(1.5),
-					bigInt32(2),
-					bigFloat64(2.5),
-				),
-				map[string]string{"TTYPE1": "ALPHA", "TTYPE2": "BETA"},
-			),
-			want: []rowCall{
-				{ix: 0, vals: []any{int32(1), 1.5}},
-				{ix: 1, vals: []any{int32(2), 2.5}},
-			},
+	tests := map[string]func() HDU{
+		"NAXIS is not 2": func() HDU {
+			return withHeaders(base(), Headers{"NAXIS": "1"})
 		},
-		"null values passed as nil": {
-			hdu: binHDUExtra(4, 3, "1J",
-				bigInt32(0, 5, 7),
-				map[string]string{"TNULL": "0"},
-			),
-			want: []rowCall{
-				{ix: 0, vals: []any{nil}},
-				{ix: 1, vals: []any{int32(5)}},
-				{ix: 2, vals: []any{int32(7)}},
-			},
+		"BITPIX is not 8": func() HDU {
+			return withHeaders(base(), Headers{"BITPIX": "16"})
 		},
-		"multi-value column": {
-			hdu: binHDUExtra(6, 2, "2B,1J",
-				slices.Concat(
-					[]byte{1, 2},
-					bigInt32(100),
-					[]byte{3, 4},
-					bigInt32(200),
-				),
-				nil,
-			),
-			want: []rowCall{
-				{ix: 0, vals: []any{[]uint8{1, 2}, int32(100)}},
-				{ix: 1, vals: []any{[]uint8{3, 4}, int32(200)}},
-			},
+		"negative PCOUNT": func() HDU {
+			return withHeaders(base(), Headers{"PCOUNT": "-1"})
 		},
-		"string column": {
-			hdu: binHDUExtra(5, 2, "5A",
-				[]byte("ab   cd   "),
-				map[string]string{"TTYPE1": "NAME"},
-			),
-			want: []rowCall{
-				{ix: 0, vals: []any{"ab"}},
-				{ix: 1, vals: []any{"cd"}},
-			},
+		"heap too short": func() HDU {
+			return withHeaders(base(), Headers{"PCOUNT": "8"})
 		},
-		"zero rows table": {
-			hdu:  binHDUExtra(4, 0, "1J", nil, nil),
-			want: nil,
+		"THEAP is not a number": func() HDU {
+			return withHeaders(heapBase(), Headers{"THEAP": "x"})
 		},
-		"zero columns table": {
-			hdu: newHDU(Headers{
-				"XTENSION": "BINTABLE", "BITPIX": "8", "NAXIS": "2",
-				"NAXIS1": "2", "NAXIS2": "2", "TFIELDS": "0", "PCOUNT": "0",
-			}, []byte{0, 0, 0, 0}),
-			want: []rowCall{
-				{ix: 0, vals: []any{}},
-				{ix: 1, vals: []any{}},
-			},
+		"THEAP inside the table rows": func() HDU {
+			return withHeaders(heapBase(), Headers{"THEAP": "4"})
 		},
-		"stop after first row": {
-			hdu: binHDUExtra(4, 4, "1J",
-				bigInt32(1, 2, 3, 4),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			limit: 1,
-			want: []rowCall{
-				{ix: 0, vals: []any{int32(1)}},
-			},
+		"THEAP after the heap end": func() HDU {
+			return withHeaders(heapBase(), Headers{"THEAP": "100"})
 		},
-		"stop after second row": {
-			hdu: binHDUExtra(4, 4, "1J",
-				bigInt32(1, 2, 3, 4),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			limit: 2,
-			want: []rowCall{
-				{ix: 0, vals: []any{int32(1)}},
-				{ix: 1, vals: []any{int32(2)}},
-			},
+		"GCOUNT is not 1": func() HDU {
+			return withHeaders(base(), Headers{"GCOUNT": "2"})
 		},
-		"nil fn is noop": {
-			hdu: binHDUExtra(4, 4, "1J",
-				bigInt32(1, 2, 3, 4),
-				map[string]string{"TTYPE1": "VAL"},
-			),
-			nilFn: true,
-			want:  nil,
+		"invalid PCOUNT text": func() HDU {
+			return withHeaders(base(), Headers{"PCOUNT": "x"})
+		},
+		"duplicate column name ignoring case": func() HDU {
+			return withHeaders(base(), Headers{"TTYPE1": "Flux", "TTYPE2": "FLUX"})
+		},
+		"TSCAL is zero": func() HDU {
+			return withHeaders(base(), Headers{"TSCAL1": "0"})
+		},
+		"invalid TZERO": func() HDU {
+			return withHeaders(base(), Headers{"TZERO2": "abc"})
+		},
+		"too many fields": func() HDU {
+			return withHeaders(base(), Headers{"TFIELDS": "1000"})
+		},
+		"NAXIS1 times NAXIS2 overflows": func() HDU {
+			return withHeaders(base(), Headers{
+				"NAXIS1": "4611686018427387904", "NAXIS2": "4",
+			})
+		},
+		"invalid maxelem suffix": func() HDU {
+			return withHeaders(base(), Headers{"TFORM2": "1PJ(abc)"})
+		},
+		"string length greater than repeat count": func() HDU {
+			return withHeaders(base(), Headers{"TFORM1": "2A3"})
+		},
+		"missing TFORM": func() HDU {
+			return withoutHeaders(base(), "TFORM2")
+		},
+		"unsupported format": func() HDU {
+			return withHeaders(base(), Headers{"TFORM1": "1Z"})
+		},
+		"variable-length column with repeat count": func() HDU {
+			return withHeaders(base(), Headers{"TFORM2": "2PJ(4)"})
+		},
+		"unsupported heap element type": func() HDU {
+			return withHeaders(base(), Headers{"TFORM2": "1PZ(4)"})
+		},
+		"column exceeds row width": func() HDU {
+			return withHeaders(base(), Headers{"TFORM2": "2D"})
+		},
+		"repeat count exceeds row width": func() HDU {
+			return withHeaders(base(), Headers{"TFORM1": "100J"})
+		},
+		"invalid TNULL": func() HDU {
+			return withHeaders(base(), Headers{"TNULL1": "abc"})
+		},
+		"TDIM does not match repeat count": func() HDU {
+			return withHeaders(base(), Headers{"TDIM1": "(3)"})
+		},
+		"TDIM without parentheses": func() HDU {
+			return withHeaders(base(), Headers{"TDIM1": "1"})
+		},
+		"TDIM with zero dimension": func() HDU {
+			return withHeaders(base(), Headers{"TDIM1": "(0)"})
+		},
+		"heap descriptor count exceeds heap": func() HDU {
+			return binTableHDU(1, []binCol{
+				{form: "1PJ", width: 8, cells: [][]byte{{0, 0, 0, 3, 0, 0, 0, 0}}},
+			}, []byte{0, 0, 0, 1}, nil)
+		},
+		"heap descriptor offset exceeds heap": func() HDU {
+			return binTableHDU(1, []binCol{
+				{form: "1PJ", width: 8, cells: [][]byte{{0, 0, 0, 1, 0, 0, 0, 5}}},
+			}, []byte{0, 0, 0, 1}, nil)
+		},
+		"negative heap descriptor count": func() HDU {
+			return binTableHDU(1, []binCol{
+				{form: "1PJ", width: 8, cells: [][]byte{{0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}}},
+			}, []byte{0, 0, 0, 1}, nil)
 		},
 	}
 
-	for name, tt := range tests {
+	for name, build := range tests {
 		t.Run(name, func(t *testing.T) {
-			tbl, err := ToTable(tt.hdu)
-			if err != nil {
-				t.Fatalf("ToTable() error=%v", err)
+			tbl, err := ToTable(build())
+			if err == nil {
+				t.Errorf("ToTable() error=nil, want error")
 			}
 
-			var got []rowCall
-			var fn func(rowIx int, vals []any) bool
-
-			if !tt.nilFn {
-				fn = func(rowIx int, vals []any) bool {
-					got = append(got, rowCall{ix: rowIx, vals: vals})
-					return tt.limit == 0 || len(got) < tt.limit
-				}
-			}
-
-			tbl.ForEachRow(fn)
-
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("ForEachRow calls=%+v want %+v", got, tt.want)
+			if tbl != nil {
+				t.Errorf("ToTable() table=%v, want nil", tbl)
 			}
 		})
 	}
 }
 
-// newHDU creates an HDU from headers and raw data.
-func newHDU(h Headers, data []byte) HDU {
+func TestToTableMeta(t *testing.T) {
+	hdu := asciiTableHDU(4, 2, []asciiCol{
+		{form: "I4", bcol: 1, values: []string{"  1", "  2"}},
+	}, Headers{"TTYPE1": "VAL", "EXTNAME": "OBS"})
+
+	tbl, err := ToTable(hdu)
+	if err != nil {
+		t.Fatalf("ToTable() error=%v", err)
+	}
+
+	if tbl.Type != ExtTable {
+		t.Errorf("Type=%q want %q", tbl.Type, ExtTable)
+	}
+
+	if tbl.ExtName != "OBS" {
+		t.Errorf("ExtName=%q want %q", tbl.ExtName, "OBS")
+	}
+
+	if tbl.RowCount != 2 {
+		t.Errorf("RowCount=%d want 2", tbl.RowCount)
+	}
+
+	if !maps.Equal(tbl.Headers, hdu.Headers) {
+		t.Errorf("Headers=%v want %v", tbl.Headers, hdu.Headers)
+	}
+
+	hdu.Headers["EXTNAME"] = "CHANGED"
+	if tbl.Headers["EXTNAME"] != "OBS" {
+		t.Errorf("Headers share memory with the HDU")
+	}
+
+	if !slices.Equal(tbl.Columns, []string{"VAL"}) {
+		t.Errorf("Columns=%v want [VAL]", tbl.Columns)
+	}
+}
+
+func TestToTableErrors(t *testing.T) {
+	base := func() HDU {
+		return asciiTableHDU(6, 2, []asciiCol{
+			{form: "I3", bcol: 1, values: []string{"  1", "  2"}},
+			{form: "A3", bcol: 4, values: []string{"abc", "def"}},
+		}, Headers{"TTYPE1": "A", "TTYPE2": "B"})
+	}
+
+	tests := map[string]func() HDU{
+		"not a table extension": func() HDU {
+			return withHeaders(base(), Headers{"XTENSION": "IMAGE"})
+		},
+		"NAXIS is not 2": func() HDU {
+			return withHeaders(base(), Headers{"NAXIS": "1"})
+		},
+		"BITPIX is not 8": func() HDU {
+			return withHeaders(base(), Headers{"BITPIX": "16"})
+		},
+		"PCOUNT is not zero": func() HDU {
+			return withHeaders(base(), Headers{"PCOUNT": "4"})
+		},
+		"invalid NAXIS1": func() HDU {
+			return withHeaders(base(), Headers{"NAXIS1": "0"})
+		},
+		"invalid NAXIS2": func() HDU {
+			return withHeaders(base(), Headers{"NAXIS2": "-1"})
+		},
+		"missing TFIELDS": func() HDU {
+			return withoutHeaders(base(), "TFIELDS")
+		},
+		"negative TFIELDS": func() HDU {
+			return withHeaders(base(), Headers{"TFIELDS": "-1"})
+		},
+		"data too short": func() HDU {
+			u := base()
+			u.Data = u.Data[:len(u.Data)-1]
+			return u
+		},
+		"missing TFORM": func() HDU {
+			return withoutHeaders(base(), "TFORM2")
+		},
+		"missing TBCOL": func() HDU {
+			return withoutHeaders(base(), "TBCOL1")
+		},
+		"invalid TBCOL": func() HDU {
+			return withHeaders(base(), Headers{"TBCOL1": "x"})
+		},
+		"TBCOL zero": func() HDU {
+			return withHeaders(base(), Headers{"TBCOL1": "0"})
+		},
+		"field exceeds row width": func() HDU {
+			return withHeaders(base(), Headers{"TBCOL2": "5"})
+		},
+		"unsupported ASCII format": func() HDU {
+			return withHeaders(base(), Headers{"TFORM1": "X3"})
+		},
+		"decimal width for I format": func() HDU {
+			return withHeaders(base(), Headers{"TFORM1": "I3.2"})
+		},
+	}
+
+	for name, build := range tests {
+		t.Run(name, func(t *testing.T) {
+			tbl, err := ToTable(build())
+			if err == nil {
+				t.Errorf("ToTable() error=nil, want error")
+			}
+
+			if tbl != nil {
+				t.Errorf("ToTable() table=%v, want nil", tbl)
+			}
+		})
+	}
+}
+
+// binCol describes a single column of a test BINTABLE. width is the column width in
+// bytes and cells holds the raw big-endian bytes of each row, zero padded to width.
+type binCol struct {
+	form  string
+	width int
+	cells [][]byte
+}
+
+// binTableHDU builds a BINTABLE HDU of rows rows. The row width is the sum of the column
+// widths. heap is appended after the rows and PCOUNT is set to its length. Keys from extra
+// are set on the header after the generated cards, so they override them.
+func binTableHDU(rows int, cols []binCol, heap []byte, extra Headers) HDU {
+	rowWidth := 0
+	for _, c := range cols {
+		rowWidth += c.width
+	}
+
+	h := Headers{
+		"XTENSION": "BINTABLE",
+		"BITPIX":   "8",
+		"NAXIS":    "2",
+		"NAXIS1":   strconv.Itoa(rowWidth),
+		"NAXIS2":   strconv.Itoa(rows),
+		"PCOUNT":   strconv.Itoa(len(heap)),
+		"GCOUNT":   "1",
+		"TFIELDS":  strconv.Itoa(len(cols)),
+	}
+
+	data := make([]byte, rowWidth*rows, rowWidth*rows+len(heap))
+	off := 0
+	for i, c := range cols {
+		h["TFORM"+strconv.Itoa(i+1)] = c.form
+		for r, cell := range c.cells {
+			copy(data[r*rowWidth+off:r*rowWidth+off+c.width], cell)
+		}
+
+		off += c.width
+	}
+
+	data = append(data, heap...)
+	maps.Copy(h, extra)
+
 	return HDU{Headers: h, Data: data}
 }
 
-// namedHDU sets TTYPE1 of a single-column HDU to name.
-func namedHDU(u HDU, name string) HDU {
-	u.Headers["TTYPE1"] = name
-	return u
+// bits32 returns the big-endian IEEE 754 encoding of f.
+func bits32(f float32) []byte {
+	return binary.BigEndian.AppendUint32(nil, math.Float32bits(f))
 }
 
-// wantRowCount checks that the table, every column and the NAXIS2 header
-// report n rows.
-func wantRowCount(t *testing.T, tbl *Table, n int) {
-	t.Helper()
+// bits64 returns the big-endian IEEE 754 encoding of f.
+func bits64(f float64) []byte {
+	return binary.BigEndian.AppendUint64(nil, math.Float64bits(f))
+}
 
-	if tbl.RowCount != n {
-		t.Errorf("RowCount=%d want %d", tbl.RowCount, n)
+// asciiCol describes a single column of a test ASCII table. bcol is the
+// 1-based starting byte (TBCOLn) and values holds the raw field text per row.
+type asciiCol struct {
+	form   string
+	bcol   int
+	values []string
+}
+
+// asciiTableHDU builds an ASCII TABLE HDU of rows rows, each rowWidth bytes
+// wide. Fields are placed at TBCOLn, the remaining bytes are spaces. Keys from
+// extra are set on the header after the generated cards, so they override them.
+func asciiTableHDU(rowWidth, rows int, cols []asciiCol, extra Headers) HDU {
+	h := Headers{
+		"XTENSION": "TABLE",
+		"BITPIX":   "8",
+		"NAXIS":    "2",
+		"NAXIS1":   strconv.Itoa(rowWidth),
+		"NAXIS2":   strconv.Itoa(rows),
+		"PCOUNT":   "0",
+		"GCOUNT":   "1",
+		"TFIELDS":  strconv.Itoa(len(cols)),
 	}
 
-	for _, c := range tbl.Columns {
-		if c.Len() != n {
-			t.Errorf("column %q Len=%d want %d", c.Meta().Name, c.Len(), n)
+	data := []byte(strings.Repeat(" ", rowWidth*rows))
+	for i, c := range cols {
+		n := strconv.Itoa(i + 1)
+		h["TFORM"+n] = c.form
+		h["TBCOL"+n] = strconv.Itoa(c.bcol)
+
+		for r, v := range c.values {
+			copy(data[r*rowWidth+c.bcol-1:], v)
 		}
 	}
 
-	if got := tbl.Headers["NAXIS2"]; got != strconv.Itoa(n) {
-		t.Errorf("NAXIS2=%q want %q", got, strconv.Itoa(n))
-	}
+	maps.Copy(h, extra)
+
+	return HDU{Headers: h, Data: data}
 }
 
-// wantColumn checks the data of the named column against want.
-func wantColumn[T any](t *testing.T, tbl *Table, name string, want []T) {
+// withHeaders sets the given cards on u and returns it.
+func withHeaders(u HDU, kv Headers) HDU {
+	maps.Copy(u.Headers, kv)
+	return u
+}
+
+// withoutHeaders removes the given cards from u and returns it.
+func withoutHeaders(u HDU, keys ...string) HDU {
+	for _, k := range keys {
+		delete(u.Headers, k)
+	}
+	return u
+}
+
+// sameValue compares two table values, treating NaN as equal to NaN.
+func sameValue(a, b any) bool {
+	fa, aok := a.(float64)
+	fb, bok := b.(float64)
+	if aok && bok && math.IsNaN(fa) && math.IsNaN(fb) {
+		return true
+	}
+
+	return reflect.DeepEqual(a, b)
+}
+
+// wantAnyColumn checks the values of the named column against want.
+func wantAnyColumn(t *testing.T, tbl *Table, name string, want []any) {
 	t.Helper()
 
-	got, err := GetColumn[T](tbl, name)
-	if err != nil {
-		t.Errorf("GetColumn(%s): %v", name, err)
+	got, ok := tbl.Data[name]
+	if !ok {
+		t.Errorf("column %q missing", name)
 		return
 	}
 
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("column %s=%v want %v", name, got, want)
+	if len(got) != len(want) {
+		t.Errorf("column %q len=%d want %d", name, len(got), len(want))
+		return
 	}
-}
 
-// rowCall records a single fn invocation of Table.ForEachRow.
-type rowCall struct {
-	ix   int
-	vals []any
+	for i := range want {
+		if !sameValue(got[i], want[i]) {
+			t.Errorf(
+				"column %q row %d=%v (%T) want %v (%T)",
+				name, i, got[i], got[i], want[i], want[i],
+			)
+		}
+	}
 }
