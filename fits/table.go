@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -109,6 +110,11 @@ type Column interface {
 	// GetAny returns the value at the given 0-based row, or nil if the value
 	// is undefined (null). It panics if row is out of range.
 	GetAny(row int) any
+	// Sort returns sorted copy of Column. This sort is not guaranteed
+	// to be stable. cmp(a, b) should return a negative number when a < b,
+	// a positive number when a > b and zero when a == b or
+	// a and b are incomparable in the sense of a strict weak ordering.
+	Sort(cmp func(a, b any) int) Column
 	// filter keeps only the rows marked true in keep, where n is the number
 	// of true values in keep.
 	filter(keep []bool, n int)
@@ -141,6 +147,46 @@ func (c *TypedColumn[T]) GetAny(row int) any {
 		return nil
 	}
 	return c.Data[row]
+}
+
+// Sort returns sorted copy of Column. This sort is not guaranteed
+// to be stable. cmp(a, b) should return a negative number when a < b,
+// a positive number when a > b and zero when a == b or
+// a and b are incomparable in the sense of a strict weak ordering.
+func (c *TypedColumn[T]) Sort(cmp func(a, b any) int) Column {
+	if cmp == nil {
+		return nil
+	}
+
+	n := c.Len()
+	perm := make([]int, n)
+	for i := range perm {
+		perm[i] = i
+	}
+
+	slices.SortFunc(perm, func(i, j int) int {
+		return cmp(c.GetAny(i), c.GetAny(j))
+	})
+
+	out := &TypedColumn[T]{
+		meta: c.meta,
+		Data: make([]T, n),
+	}
+	out.meta.Dim = slices.Clone(c.meta.Dim)
+
+	if c.Null != nil {
+		out.Null = make([]bool, n)
+	}
+
+	for i, p := range perm {
+		out.Data[i] = c.Data[p]
+
+		if c.Null != nil {
+			out.Null[i] = c.Null[p]
+		}
+	}
+
+	return out
 }
 
 // filter keeps only the rows marked true in keep, where n is the number of

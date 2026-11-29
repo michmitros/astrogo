@@ -1,6 +1,7 @@
 package fits
 
 import (
+	"cmp"
 	"encoding/binary"
 	"math"
 	"reflect"
@@ -604,6 +605,300 @@ func TestTypedColumn(t *testing.T) {
 			t.Errorf("GetAny(0)=%v", nc.GetAny(0))
 		}
 	})
+}
+
+func TestTypedColumnSort(t *testing.T) {
+	cmpBool := func(a, b any) int {
+		x, y := a.(bool), b.(bool)
+		switch {
+		case x == y:
+			return 0
+		case !x:
+			return -1
+		}
+		return 1
+	}
+
+	cmpFirst := func(a, b any) int {
+		return cmp.Compare(a.([]int32)[0], b.([]int32)[0])
+	}
+
+	nullsFirst := func(a, b any) int {
+		switch {
+		case a == nil && b == nil:
+			return 0
+		case a == nil:
+			return -1
+		case b == nil:
+			return 1
+		}
+		return cmp.Compare(a.(int64), b.(int64))
+	}
+
+	sawNil := false
+	nullSpy := func(a, b any) int {
+		if a == nil || b == nil {
+			sawNil = true
+		}
+		return nullsLastCmp[int64](false)(a, b)
+	}
+
+	tests := map[string]struct {
+		col   Column
+		cmp   func(a, b any) int
+		check func(t *testing.T, got Column)
+	}{
+		"nil cmp returns nil": {
+			col: &TypedColumn[int64]{Data: []int64{2, 1}},
+			cmp: nil,
+			check: func(t *testing.T, got Column) {
+				if got != nil {
+					t.Errorf("Sort(nil)=%v want nil", got)
+				}
+			},
+		},
+		"int64 ascending": {
+			col: &TypedColumn[int64]{Data: []int64{3, -7, 0, 3}},
+			cmp: nullsLastCmp[int64](false),
+			check: func(t *testing.T, got Column) {
+				if want := []int64{-7, 0, 3, 3}; !slices.Equal(sortedAs[int64](t, got).Data, want) {
+					t.Errorf("Data=%v want %v", sortedAs[int64](t, got).Data, want)
+				}
+			},
+		},
+		"int64 descending": {
+			col: &TypedColumn[int64]{Data: []int64{3, -7, 0, 3}},
+			cmp: nullsLastCmp[int64](true),
+			check: func(t *testing.T, got Column) {
+				if want := []int64{3, 3, 0, -7}; !slices.Equal(sortedAs[int64](t, got).Data, want) {
+					t.Errorf("Data=%v want %v", sortedAs[int64](t, got).Data, want)
+				}
+			},
+		},
+		"float64 ascending": {
+			col: &TypedColumn[float64]{Data: []float64{2.5, -1.0, 0, 1e-3}},
+			cmp: nullsLastCmp[float64](false),
+			check: func(t *testing.T, got Column) {
+				if want := []float64{-1.0, 0, 1e-3, 2.5}; !slices.Equal(sortedAs[float64](t, got).Data, want) {
+					t.Errorf("Data=%v want %v", sortedAs[float64](t, got).Data, want)
+				}
+			},
+		},
+		"string ascending": {
+			col: &TypedColumn[string]{Data: []string{"b", "a", "c"}},
+			cmp: nullsLastCmp[string](false),
+			check: func(t *testing.T, got Column) {
+				if want := []string{"a", "b", "c"}; !slices.Equal(sortedAs[string](t, got).Data, want) {
+					t.Errorf("Data=%v want %v", sortedAs[string](t, got).Data, want)
+				}
+			},
+		},
+		"bool false before true": {
+			col: &TypedColumn[bool]{Data: []bool{true, false, true, false}},
+			cmp: cmpBool,
+			check: func(t *testing.T, got Column) {
+				if want := []bool{false, false, true, true}; !slices.Equal(sortedAs[bool](t, got).Data, want) {
+					t.Errorf("Data=%v want %v", sortedAs[bool](t, got).Data, want)
+				}
+			},
+		},
+		"multi-value column by first element": {
+			col: &TypedColumn[[]int32]{Data: [][]int32{{3, 0}, {1, 9}, {2, 5}}},
+			cmp: cmpFirst,
+			check: func(t *testing.T, got Column) {
+				want := [][]int32{{1, 9}, {2, 5}, {3, 0}}
+				if !reflect.DeepEqual(sortedAs[[]int32](t, got).Data, want) {
+					t.Errorf("Data=%v want %v", sortedAs[[]int32](t, got).Data, want)
+				}
+			},
+		},
+		"empty column": {
+			col: &TypedColumn[int64]{Data: []int64{}},
+			cmp: nullsLastCmp[int64](false),
+			check: func(t *testing.T, got Column) {
+				if n := got.Len(); n != 0 {
+					t.Errorf("Len=%d want 0", n)
+				}
+			},
+		},
+		"single row": {
+			col: &TypedColumn[int64]{Data: []int64{42}},
+			cmp: nullsLastCmp[int64](false),
+			check: func(t *testing.T, got Column) {
+				if want := []int64{42}; !slices.Equal(sortedAs[int64](t, got).Data, want) {
+					t.Errorf("Data=%v want %v", sortedAs[int64](t, got).Data, want)
+				}
+			},
+		},
+		"nulls move with their values": {
+			col: &TypedColumn[int64]{
+				Data: []int64{3, 0, 1, 2},
+				Null: []bool{false, true, false, false},
+			},
+			cmp: nullsLastCmp[int64](false),
+			check: func(t *testing.T, got Column) {
+				tc := sortedAs[int64](t, got)
+				if want := []int64{1, 2, 3, 0}; !slices.Equal(tc.Data, want) {
+					t.Errorf("Data=%v want %v", tc.Data, want)
+				}
+				if want := []bool{false, false, false, true}; !slices.Equal(tc.Null, want) {
+					t.Errorf("Null=%v want %v", tc.Null, want)
+				}
+				if tc.GetAny(3) != nil {
+					t.Errorf("GetAny(3)=%v want nil", tc.GetAny(3))
+				}
+			},
+		},
+		"nulls placed by cmp": {
+			col: &TypedColumn[int64]{
+				Data: []int64{3, 0, 1, 2},
+				Null: []bool{false, true, false, false},
+			},
+			cmp: nullsFirst,
+			check: func(t *testing.T, got Column) {
+				tc := sortedAs[int64](t, got)
+				if want := []int64{0, 1, 2, 3}; !slices.Equal(tc.Data, want) {
+					t.Errorf("Data=%v want %v", tc.Data, want)
+				}
+				if want := []bool{true, false, false, false}; !slices.Equal(tc.Null, want) {
+					t.Errorf("Null=%v want %v", tc.Null, want)
+				}
+			},
+		},
+		"all null": {
+			col: &TypedColumn[int64]{
+				Data: []int64{7, 8},
+				Null: []bool{true, true},
+			},
+			cmp: nullsLastCmp[int64](false),
+			check: func(t *testing.T, got Column) {
+				if n := got.Len(); n != 2 {
+					t.Errorf("Len=%d want 2", n)
+				}
+				tc := sortedAs[int64](t, got)
+				for r := range tc.Len() {
+					if tc.GetAny(r) != nil {
+						t.Errorf("GetAny(%d)=%v want nil", r, tc.GetAny(r))
+					}
+				}
+			},
+		},
+		"nil Null stays nil": {
+			col: &TypedColumn[string]{Data: []string{"b", "a"}},
+			cmp: nullsLastCmp[string](false),
+			check: func(t *testing.T, got Column) {
+				if tc := sortedAs[string](t, got); tc.Null != nil {
+					t.Errorf("Null=%v want nil", tc.Null)
+				}
+			},
+		},
+		"result is independent": {
+			col: &TypedColumn[int64]{
+				Data: []int64{2, 1},
+				Null: []bool{false, true},
+				meta: ColumnMeta{Name: "FOO", Dim: []int{2, 3}},
+			},
+			cmp: nullsLastCmp[int64](false),
+			check: func(t *testing.T, got Column) {
+				tc := sortedAs[int64](t, got)
+				tc.Data[0] = 100
+				tc.Null[0] = true
+				tc.Meta().Dim[0] = 9
+			},
+		},
+		"meta preserved": {
+			col: &TypedColumn[int64]{
+				meta: ColumnMeta{
+					Index: 2, Name: "FOO", Format: "1J", Unit: "m", Dim: []int{2, 3},
+					Scale: 2.0, Zero: 10.0, NullVal: "-99", AsciiCol: 5,
+				},
+				Data: []int64{2, 1},
+			},
+			cmp: nullsLastCmp[int64](false),
+			check: func(t *testing.T, got Column) {
+				want := ColumnMeta{
+					Index: 2, Name: "FOO", Format: "1J", Unit: "m", Dim: []int{2, 3},
+					Scale: 2.0, Zero: 10.0, NullVal: "-99", AsciiCol: 5,
+				}
+				if m := got.Meta(); !reflect.DeepEqual(m, want) {
+					t.Errorf("Meta=%+v want %+v", m, want)
+				}
+			},
+		},
+		"cmp receives nil for null": {
+			col: &TypedColumn[int64]{
+				Data: []int64{5, 0, 1},
+				Null: []bool{false, true, false},
+			},
+			cmp: nullSpy,
+			check: func(t *testing.T, got Column) {
+				if !sawNil {
+					t.Error("cmp was never called with nil")
+				}
+
+				if want := []int64{1, 5, 0}; !slices.Equal(sortedAs[int64](t, got).Data, want) {
+					t.Errorf("Data=%v want %v", sortedAs[int64](t, got).Data, want)
+				}
+			},
+		},
+		"original unchanged": {
+			col: &TypedColumn[int64]{
+				Data: []int64{3, 0, 1},
+				Null: []bool{false, true, false},
+			},
+			cmp: nullsLastCmp[int64](false),
+		},
+		"sorting sorted result is idempotent": {
+			col: &TypedColumn[int64]{
+				Data: []int64{3, 0, 1, 2},
+				Null: []bool{false, true, false, false},
+			},
+			cmp: nullsLastCmp[int64](false),
+			check: func(t *testing.T, got Column) {
+				once := sortedAs[int64](t, got)
+				twice := sortedAs[int64](t, got.Sort(nullsLastCmp[int64](false)))
+
+				if !slices.Equal(once.Data, twice.Data) || !slices.Equal(once.Null, twice.Null) {
+					t.Errorf("twice Data=%v Null=%v, once Data=%v Null=%v",
+						twice.Data,
+						twice.Null,
+						once.Data,
+						once.Null,
+					)
+				}
+			},
+		},
+	}
+
+	snapshot := func(c Column) []any {
+		vals := make([]any, c.Len())
+		for r := range vals {
+			vals[r] = c.GetAny(r)
+		}
+
+		return vals
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			wantVals := snapshot(tt.col)
+			wantMeta := tt.col.Meta()
+			wantMeta.Dim = slices.Clone(wantMeta.Dim)
+
+			got := tt.col.Sort(tt.cmp)
+			if tt.check != nil {
+				tt.check(t, got)
+			}
+
+			if gotVals := snapshot(tt.col); !reflect.DeepEqual(gotVals, wantVals) {
+				t.Errorf("source values=%v want %v", gotVals, wantVals)
+			}
+
+			if m := tt.col.Meta(); !reflect.DeepEqual(m, wantMeta) {
+				t.Errorf("source Meta=%+v want %+v", m, wantMeta)
+			}
+		})
+	}
 }
 
 func TestFilterRows(t *testing.T) {
@@ -1516,4 +1811,36 @@ func wantColumn[T any](t *testing.T, tbl *Table, name string, want []T) {
 type rowCall struct {
 	ix   int
 	vals []any
+}
+
+// nullsLastCmp returns a comparator for T values that places nil (null) after
+// all values. Values are ordered ascending, or descending when desc is true.
+func nullsLastCmp[T cmp.Ordered](desc bool) func(a, b any) int {
+	return func(a, b any) int {
+		switch {
+		case a == nil && b == nil:
+			return 0
+		case a == nil:
+			return 1
+		case b == nil:
+			return -1
+		}
+
+		if desc {
+			return cmp.Compare(b.(T), a.(T))
+		}
+		return cmp.Compare(a.(T), b.(T))
+	}
+}
+
+// sortedAs asserts that c is a *TypedColumn[T] and returns it.
+func sortedAs[T any](t *testing.T, c Column) *TypedColumn[T] {
+	t.Helper()
+
+	tc, ok := c.(*TypedColumn[T])
+	if !ok {
+		t.Fatalf("Sort returned %T, want *TypedColumn", c)
+	}
+
+	return tc
 }
