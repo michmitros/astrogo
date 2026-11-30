@@ -709,6 +709,732 @@ func TestToTableErrors(t *testing.T) {
 	}
 }
 
+func TestTableColumn(t *testing.T) {
+	tests := map[string]struct {
+		tbl  *Table
+		col  string
+		want []any
+	}{
+		"values in row order": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			col:  "A",
+			want: []any{int64(1), int64(2)},
+		},
+		"NaN and nil values as stored": {
+			tbl: newTestTable([]string{"F"},
+				[]any{math.NaN()},
+				[]any{nil},
+			),
+			col:  "F",
+			want: []any{math.NaN(), nil},
+		},
+		"table without rows returns empty slice": {
+			tbl:  newTestTable([]string{"A"}),
+			col:  "A",
+			want: []any{},
+		},
+		"missing column returns nil": {
+			tbl:  newTestTable([]string{"A"}, []any{int64(1)}),
+			col:  "Z",
+			want: nil,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := tt.tbl.Column(tt.col)
+			if (got == nil) != (tt.want == nil) {
+				t.Fatalf("Column(%q) nil=%v want nil=%v", tt.col, got == nil, tt.want == nil)
+			}
+
+			if !slices.EqualFunc(got, tt.want, sameValue) {
+				t.Errorf("Column(%q)=%v want %v", tt.col, got, tt.want)
+			}
+
+			// The returned slice is a copy, so changing it must not change the table.
+			if len(got) > 0 {
+				orig := slices.Clone(tt.tbl.Data[tt.col])
+				got[0] = "changed"
+				if !slices.EqualFunc(tt.tbl.Data[tt.col], orig, sameValue) {
+					t.Errorf("modifying Column(%q) result changed the table", tt.col)
+				}
+			}
+		})
+	}
+}
+
+func TestTableForEachRow(t *testing.T) {
+	tests := map[string]struct {
+		tbl     *Table
+		nilFn   bool
+		wantIx  []int
+		wantRow []Row
+	}{
+		"calls fn for every row in order": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			wantIx: []int{0, 1},
+			wantRow: []Row{
+				{"A": int64(1), "B": "x"},
+				{"A": int64(2), "B": "y"},
+			},
+		},
+		"table without rows never calls fn": {
+			tbl: newTestTable([]string{"A"}),
+		},
+		"nil fn does nothing": {
+			tbl:   newTestTable([]string{"A"}, []any{int64(1)}),
+			nilFn: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			var fn func(row Row, ix int)
+			var gotIx []int
+			var gotRows []Row
+
+			if !tt.nilFn {
+				fn = func(row Row, ix int) {
+					gotIx = append(gotIx, ix)
+					gotRows = append(gotRows, maps.Clone(row))
+
+					// The row is a copy, so changing it must not change the table.
+					for k := range row {
+						row[k] = "changed"
+					}
+				}
+			}
+
+			tt.tbl.ForEachRow(fn)
+
+			if !slices.Equal(gotIx, tt.wantIx) {
+				t.Errorf("indexes=%v want %v", gotIx, tt.wantIx)
+			}
+
+			if len(gotRows) != len(tt.wantRow) {
+				t.Fatalf("rows=%d want %d", len(gotRows), len(tt.wantRow))
+			}
+
+			for i, want := range tt.wantRow {
+				if !maps.EqualFunc(gotRows[i], want, sameValue) {
+					t.Errorf("row %d=%v want %v", i, gotRows[i], want)
+				}
+
+				if !maps.EqualFunc(tt.tbl.Row(i), want, sameValue) {
+					t.Errorf("table row %d=%v want %v", i, tt.tbl.Row(i), want)
+				}
+			}
+		})
+	}
+}
+
+func TestTableFilter(t *testing.T) {
+	tests := map[string]struct {
+		tbl       *Table
+		predicate func(row Row, ix int) bool
+		want      *Table
+	}{
+		"keep if predicate is true": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+			predicate: func(row Row, _ int) bool {
+				return row["A"].(int64) > 1
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+		},
+		"predicate receives the original index": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+			predicate: func(_ Row, ix int) bool {
+				return ix != 1
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(3), "c"},
+			),
+		},
+		"all rows removed": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+			predicate: func(Row, int) bool { return false },
+			want:      newTestTable([]string{"A", "B"}),
+		},
+		"all rows kept": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+			predicate: func(Row, int) bool { return true },
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+		},
+		"table without rows stays empty": {
+			tbl:       newTestTable([]string{"A", "B"}),
+			predicate: func(Row, int) bool { return true },
+			want:      newTestTable([]string{"A", "B"}),
+		},
+		"nil predicate does nothing": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tt.tbl.Filter(tt.predicate)
+
+			wantSameTable(t, tt.tbl, tt.want)
+		})
+	}
+}
+
+func TestTableFilterColumn(t *testing.T) {
+	tests := map[string]struct {
+		tbl       *Table
+		column    string
+		predicate func(val any, ix int) bool
+		want      *Table
+	}{
+		"keeps rows where predicate on column value is true": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+			column: "A",
+			predicate: func(val any, _ int) bool {
+				return val.(int64) >= 2
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+		},
+		"predicate receives the value of the column": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+			column: "B",
+			predicate: func(val any, _ int) bool {
+				return val == "b"
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "b"},
+			),
+		},
+		"predicate receives the original index": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+			column: "A",
+			predicate: func(_ any, ix int) bool {
+				return ix != 0
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+		},
+		"nil values are passed to predicate": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{nil, "a"},
+				[]any{int64(2), "b"},
+				[]any{nil, "c"},
+			),
+			column: "A",
+			predicate: func(val any, _ int) bool {
+				return val == nil
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{nil, "a"},
+				[]any{nil, "c"},
+			),
+		},
+		"all rows removed": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+			column:    "A",
+			predicate: func(any, int) bool { return false },
+			want:      newTestTable([]string{"A", "B"}),
+		},
+		"table without rows stays empty": {
+			tbl:       newTestTable([]string{"A"}),
+			column:    "A",
+			predicate: func(any, int) bool { return true },
+			want:      newTestTable([]string{"A"}),
+		},
+		"missing column does nothing": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+			column:    "Z",
+			predicate: func(any, int) bool { return false },
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+		},
+		"nil predicate does nothing": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+			column: "A",
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tt.tbl.FilterColumn(tt.column, tt.predicate)
+			wantSameTable(t, tt.tbl, tt.want)
+		})
+	}
+}
+
+func TestTableMap(t *testing.T) {
+	tests := map[string]struct {
+		tbl   *Table
+		mapFn func(row Row, ix int) Row
+		want  *Table
+	}{
+		"updates values of every row": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			mapFn: func(row Row, _ int) Row {
+				row["B"] = row["A"].(int64) * 10
+				return row
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), int64(10)},
+				[]any{int64(2), int64(20)},
+			),
+		},
+		"row index is passed to mapFn": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			mapFn: func(row Row, ix int) Row {
+				row["B"] = int64(ix)
+				return row
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), int64(0)},
+				[]any{int64(2), int64(1)},
+			),
+		},
+		"returned row is ignored": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			mapFn: func(row Row, _ int) Row {
+				row["A"] = int64(-1)
+				return Row{"A": "ignored", "B": "ignored"}
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(-1), "x"},
+				[]any{int64(-1), "y"},
+			),
+		},
+		"deleted key stores nil": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			mapFn: func(row Row, _ int) Row {
+				delete(row, "A")
+				return row
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{nil, "x"},
+				[]any{nil, "y"},
+			),
+		},
+		"table without rows stays empty": {
+			tbl: newTestTable([]string{"A"}),
+			mapFn: func(row Row, _ int) Row {
+				row["A"] = int64(0)
+				return row
+			},
+			want: newTestTable([]string{"A"}),
+		},
+		"nil mapFn does nothing": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tt.tbl.Map(tt.mapFn)
+
+			wantSameTable(t, tt.tbl, tt.want)
+		})
+	}
+}
+
+func TestTableDeleteColumn(t *testing.T) {
+	tests := map[string]struct {
+		tbl    *Table
+		column string
+		want   *Table
+	}{
+		"removes the first column and keeps the order of others": {
+			tbl: newTestTable([]string{"A", "B", "C"},
+				[]any{int64(1), "x", 1.5},
+				[]any{int64(2), "y", 2.5},
+			),
+			column: "A",
+			want: newTestTable([]string{"B", "C"},
+				[]any{"x", 1.5},
+				[]any{"y", 2.5},
+			),
+		},
+		"removes the middle column": {
+			tbl: newTestTable([]string{"A", "B", "C"},
+				[]any{int64(1), "x", 1.5},
+				[]any{int64(2), "y", 2.5},
+			),
+			column: "B",
+			want: newTestTable([]string{"A", "C"},
+				[]any{int64(1), 1.5},
+				[]any{int64(2), 2.5},
+			),
+		},
+		"removes the last column": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			column: "B",
+			want: newTestTable([]string{"A"},
+				[]any{int64(1)},
+				[]any{int64(2)},
+			),
+		},
+		"table without rows loses the column": {
+			tbl:    newTestTable([]string{"A", "B"}),
+			column: "A",
+			want:   newTestTable([]string{"B"}),
+		},
+		"column without Columns entry resets row count when no columns remain": {
+			tbl: func() *Table {
+				tbl := newTestTable([]string{"A"},
+					[]any{int64(1)},
+					[]any{int64(2)},
+				)
+				tbl.Columns = nil
+
+				return tbl
+			}(),
+			column: "A",
+			want:   newTestTable(nil),
+		},
+		"missing column does nothing": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+			),
+			column: "Z",
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+			),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tt.tbl.DeleteColumn(tt.column)
+
+			wantSameTable(t, tt.tbl, tt.want)
+
+			if _, ok := tt.tbl.Data[tt.column]; ok {
+				t.Errorf("column %q still present in Data", tt.column)
+			}
+		})
+	}
+}
+
+func TestTableDeleteRow(t *testing.T) {
+	tests := map[string]struct {
+		tbl  *Table
+		ix   int
+		want *Table
+	}{
+		"removes the first row": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+			ix: 0,
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+		},
+		"removes the middle row": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+			ix: 1,
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(3), "c"},
+			),
+		},
+		"removes the last row": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+			ix: 1,
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+			),
+		},
+		"removes the only row": {
+			tbl: newTestTable([]string{"A"},
+				[]any{int64(1)},
+			),
+			ix:   0,
+			want: newTestTable([]string{"A"}),
+		},
+		"negative index does nothing": {
+			tbl: newTestTable([]string{"A"},
+				[]any{int64(1)},
+				[]any{int64(2)},
+			),
+			ix: -1,
+			want: newTestTable([]string{"A"},
+				[]any{int64(1)},
+				[]any{int64(2)},
+			),
+		},
+		"index equal to row count does nothing": {
+			tbl: newTestTable([]string{"A"},
+				[]any{int64(1)},
+				[]any{int64(2)},
+			),
+			ix: 2,
+			want: newTestTable([]string{"A"},
+				[]any{int64(1)},
+				[]any{int64(2)},
+			),
+		},
+		"index beyond row count does nothing": {
+			tbl: newTestTable([]string{"A"},
+				[]any{int64(1)},
+			),
+			ix: 5,
+			want: newTestTable([]string{"A"},
+				[]any{int64(1)},
+			),
+		},
+		"table without rows does nothing": {
+			tbl:  newTestTable([]string{"A"}),
+			ix:   0,
+			want: newTestTable([]string{"A"}),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tt.tbl.DeleteRow(tt.ix)
+			wantSameTable(t, tt.tbl, tt.want)
+		})
+	}
+}
+
+func TestTableClone(t *testing.T) {
+	// metaTable returns a table with metadata set, so Clone must copy it too.
+	metaTable := func() *Table {
+		tbl := newTestTable([]string{"A", "B"},
+			[]any{int64(1), "x"},
+			[]any{int64(2), "y"},
+		)
+		tbl.Type = ExtBinTable
+		tbl.ExtName = "OBS"
+		tbl.Headers = Headers{"EXTNAME": "OBS", "TFIELDS": "2"}
+
+		return tbl
+	}
+
+	tests := map[string]struct {
+		tbl    *Table
+		mutate func(c *Table)
+		want   *Table
+	}{
+		"clone has the same content": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+		},
+		"clone copies metadata and headers": {
+			tbl:  metaTable(),
+			want: metaTable(),
+		},
+		"clone of table without rows": {
+			tbl:  newTestTable([]string{"A"}),
+			want: newTestTable([]string{"A"}),
+		},
+		"changing values in clone keeps original": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			mutate: func(c *Table) {
+				c.Map(func(row Row, _ int) Row {
+					row["A"] = int64(0)
+					return row
+				})
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+		},
+		"changing slice element in clone keeps original": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			mutate: func(c *Table) {
+				c.Data["A"][0] = int64(99)
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+		},
+		"removing rows from clone keeps original": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			mutate: func(c *Table) {
+				c.DeleteRow(0)
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+		},
+		"filtering clone keeps original": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			mutate: func(c *Table) {
+				c.Filter(func(Row, int) bool { return false })
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+		},
+		"removing columns from clone keeps original": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+			mutate: func(c *Table) {
+				c.DeleteColumn("A")
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+				[]any{int64(2), "y"},
+			),
+		},
+		"renaming column in clone keeps original": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+			),
+			mutate: func(c *Table) {
+				c.Columns[0] = "Z"
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "x"},
+			),
+		},
+		"changing headers in clone keeps original": {
+			tbl: metaTable(),
+			mutate: func(c *Table) {
+				c.Headers["EXTNAME"] = "CHANGED"
+			},
+			want: metaTable(),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			clone := tt.tbl.Clone()
+			if clone == tt.tbl {
+				t.Fatal("Clone() returned the same table")
+			}
+
+			wantSameTable(t, clone, tt.want)
+
+			if tt.mutate != nil {
+				tt.mutate(clone)
+
+				wantSameTable(t, tt.tbl, tt.want)
+			}
+		})
+	}
+}
+
 // binCol describes a single column of a test BINTABLE. width is the column width in
 // bytes and cells holds the raw big-endian bytes of each row, zero padded to width.
 type binCol struct {
@@ -815,6 +1541,60 @@ func withoutHeaders(u HDU, keys ...string) HDU {
 		delete(u.Headers, k)
 	}
 	return u
+}
+
+// newTestTable returns a Table with the given columns and rows. Each row must
+// hold one value per column, in the order of cols.
+func newTestTable(cols []string, rows ...[]any) *Table {
+	tbl := &Table{
+		RowCount: len(rows),
+		Columns:  slices.Clone(cols),
+		Data:     make(map[string][]any, len(cols)),
+	}
+
+	for i, col := range cols {
+		vals := make([]any, len(rows))
+		for r, row := range rows {
+			vals[r] = row[i]
+		}
+
+		tbl.Data[col] = vals
+	}
+
+	return tbl
+}
+
+// wantSameTable checks that got has the same metadata, columns and values as want.
+func wantSameTable(t *testing.T, got, want *Table) {
+	t.Helper()
+
+	if got.Type != want.Type {
+		t.Errorf("Type=%q want %q", got.Type, want.Type)
+	}
+
+	if got.ExtName != want.ExtName {
+		t.Errorf("ExtName=%q want %q", got.ExtName, want.ExtName)
+	}
+
+	if got.RowCount != want.RowCount {
+		t.Errorf("RowCount=%d want %d", got.RowCount, want.RowCount)
+	}
+
+	if !slices.Equal(got.Columns, want.Columns) {
+		t.Errorf("Columns=%v want %v", got.Columns, want.Columns)
+	}
+
+	if !maps.Equal(got.Headers, want.Headers) {
+		t.Errorf("Headers=%v want %v", got.Headers, want.Headers)
+	}
+
+	if len(got.Data) != len(want.Data) {
+		t.Errorf("columns=%d want %d", len(got.Data), len(want.Data))
+	}
+
+	for col, vals := range want.Data {
+		wantAnyColumn(t, got, col, vals)
+	}
 }
 
 // sameValue compares two table values, treating NaN as equal to NaN.

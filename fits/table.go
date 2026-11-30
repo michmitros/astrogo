@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -21,7 +22,7 @@ type Table struct {
 	RowCount int
 	// Columns lists the column names in the order of the table fields.
 	Columns []string
-	// Data stores table data as map colum name -> rows. Null or invalid
+	// Data stores table data as map column name -> rows. Null or invalid
 	// values are stored as NaN for float or nil otherwise. TSCALn and
 	// TZEROn are applied to numeric columns, see ToTable.
 	Data map[string][]any
@@ -29,13 +30,8 @@ type Table struct {
 	Headers Headers
 }
 
-// BitArray holds the value of a BINTABLE bit column ('X' format): BitCount
-// bits packed into Bytes, most significant bit of the first byte first.
-// Bits beyond BitCount in the last byte are padding and carry no meaning.
-type BitArray struct {
-	BitCount int
-	Bytes    []byte
-}
+// Row is a single table row mapping column name -> value.
+type Row map[string]any
 
 // ToTable parses a TABLE (ASCII) or BINTABLE extension HDU into a Table.
 //
@@ -62,6 +58,186 @@ func ToTable(u HDU) (*Table, error) {
 			"hdu is not a table: expected TABLE or BINTABLE, got XTENSION=%s",
 			u.Extension(),
 		)
+	}
+}
+
+// Row returns the row at index ix (0-based) as a new Row. It returns nil if ix
+// is out of range. Modifying the returned Row does not change the table.
+func (t *Table) Row(ix int) Row {
+	if ix < 0 || ix >= t.RowCount {
+		return nil
+	}
+
+	row := make(Row, len(t.Columns))
+	for _, col := range t.Columns {
+		row[col] = t.Data[col][ix]
+	}
+
+	return row
+}
+
+// Column returns a copy of the values of the column col. It returns nil if the
+// column does not exist.
+func (t *Table) Column(col string) []any {
+	if _, exist := t.Data[col]; !exist {
+		return nil
+	}
+
+	vals := make([]any, t.RowCount)
+	copy(vals, t.Data[col])
+
+	return vals
+}
+
+// ForEachRow calls fn for every row of the table, passing the row and its index.
+// It does nothing if fn is nil.
+func (t *Table) ForEachRow(fn func(row Row, ix int)) {
+	if fn == nil {
+		return
+	}
+
+	for ix := range t.RowCount {
+		fn(t.Row(ix), ix)
+	}
+}
+
+// Filter removes in place all rows for which predicate returns false. The
+// predicate receives the row and its original index. It does nothing if
+// predicate is nil.
+func (t *Table) Filter(predicate func(row Row, ix int) bool) {
+	if predicate == nil {
+		return
+	}
+
+	filtered := make(map[string][]any, len(t.Columns))
+	for _, col := range t.Columns {
+		filtered[col] = make([]any, 0, t.RowCount)
+	}
+
+	newRowCount := 0
+	for ix := 0; ix < t.RowCount; ix++ {
+		if !predicate(t.Row(ix), ix) {
+			continue
+		}
+
+		newRowCount++
+		for _, col := range t.Columns {
+			filtered[col] = append(filtered[col], t.Data[col][ix])
+		}
+	}
+
+	t.Data = filtered
+	t.RowCount = newRowCount
+}
+
+// FilterColumn removes in place all rows for which predicate returns false when
+// applied to the value of column and the row index. It does nothing if predicate
+// is nil or the column does not exist.
+func (t *Table) FilterColumn(column string, predicate func(val any, ix int) bool) {
+	if predicate == nil {
+		return
+	}
+
+	if _, exist := t.Data[column]; !exist {
+		return
+	}
+
+	filtered := make(map[string][]any, len(t.Columns))
+	for _, col := range t.Columns {
+		filtered[col] = make([]any, 0, t.RowCount)
+	}
+
+	newRowCount := 0
+	for ix := range t.RowCount {
+		row := t.Row(ix)
+		if !predicate(row[column], ix) {
+			continue
+		}
+
+		newRowCount++
+		for _, col := range t.Columns {
+			filtered[col] = append(filtered[col], row[col])
+		}
+	}
+
+	t.Data = filtered
+	t.RowCount = newRowCount
+}
+
+// Map calls mapFn for every row and stores the values of the row it receives
+// back into the table. The row passed to mapFn is modified in place, and the
+// value returned by mapFn is ignored. It does nothing if mapFn is nil.
+func (t *Table) Map(mapFn func(row Row, ix int) Row) {
+	if mapFn == nil {
+		return
+	}
+
+	for ix := range t.RowCount {
+		row := t.Row(ix)
+
+		mapFn(row, ix)
+
+		for _, col := range t.Columns {
+			t.Data[col][ix] = row[col]
+		}
+	}
+}
+
+// DeleteColumn removes the column from the table. It does nothing if the column
+// does not exist.
+func (t *Table) DeleteColumn(column string) {
+	if _, exist := t.Data[column]; !exist {
+		return
+	}
+
+	delete(t.Data, column)
+	for ix, col := range t.Columns {
+		if col == column {
+			t.Columns = append(t.Columns[:ix], t.Columns[ix+1:]...)
+			return
+		}
+	}
+
+	if (len(t.Columns)) == 0 {
+		t.RowCount = 0
+	}
+}
+
+// DeleteRow removes the row at index ix (0-based) from the table. It does nothing
+// if ix is out of range.
+func (t *Table) DeleteRow(ix int) {
+	if ix < 0 || ix >= t.RowCount {
+		return
+	}
+
+	t.RowCount--
+	for _, col := range t.Columns {
+		t.Data[col] = slices.Delete(t.Data[col], ix, ix+1)
+	}
+}
+
+// Clone returns a copy of the table. Column names, the column slices and headers
+// are copied, so adding, removing or replacing rows and columns in the clone does
+// not affect the original. The values themselves are copied shallowly.
+func (t *Table) Clone() *Table {
+	columns := make([]string, len(t.Columns))
+	copy(columns, t.Columns)
+
+	data := make(map[string][]any, len(t.Columns))
+	for _, col := range columns {
+		vals := make([]any, t.RowCount)
+		copy(vals, t.Data[col])
+
+		data[col] = vals
+	}
+
+	return &Table{
+		Type:     t.Type,
+		ExtName:  t.ExtName,
+		RowCount: t.RowCount,
+		Columns:  columns,
+		Data:     data,
+		Headers:  maps.Clone(t.Headers),
 	}
 }
 

@@ -6,6 +6,14 @@ import (
 	"strings"
 )
 
+// BitArray holds the value of a BINTABLE bit column ('X' format): BitCount
+// bits packed into Bytes, most significant bit of the first byte first.
+// Bits beyond BitCount in the last byte are padding and carry no meaning.
+type BitArray struct {
+	BitCount int
+	Bytes    []byte
+}
+
 // binDecoder holds the per-column TNULLn and scaling used to decode numeric values.
 type binDecoder struct {
 	hasNull bool
