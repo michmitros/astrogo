@@ -183,6 +183,45 @@ func (t *Table) Map(mapFn func(row Row, ix int) Row) {
 	}
 }
 
+// Sort sorts the table in ascending order as determined by the cmp
+// function. This sort is stable. cmp(a, b) should return
+// a negative number when a < b, a positive number when a > b
+// and zero when a == b or a and b are incomparable in the sense of
+// a strict weak ordering.
+func (t *Table) Sort(cmp func(a, b Row) int) {
+	if cmp == nil {
+		return
+	}
+
+	rows := make([]Row, t.RowCount)
+	for ix := range t.RowCount {
+		rows[ix] = t.Row(ix)
+	}
+
+	t.applyPermutation(func(ixs []int) {
+		slices.SortStableFunc(ixs, func(aIx, bIx int) int {
+			return cmp(rows[aIx], rows[bIx])
+		})
+	})
+}
+
+// SortColumn sorts the whole table by single column in ascending
+// order as determined by the cmp function. This sort is stable.
+// cmp(a, b) should return a negative number when a < b,
+// a positive number when a > b and zero when a == b or a and b
+// are incomparable in the sense of a strict weak ordering.
+func (t *Table) SortColumn(column string, cmp func(a, b any) int) {
+	if _, exist := t.Data[column]; !exist || cmp == nil {
+		return
+	}
+
+	t.applyPermutation(func(ixs []int) {
+		slices.SortStableFunc(ixs, func(aIx, bIx int) int {
+			return cmp(t.Data[column][aIx], t.Data[column][bIx])
+		})
+	})
+}
+
 // DeleteColumn removes the column from the table. It does nothing if the column
 // does not exist.
 func (t *Table) DeleteColumn(column string) {
@@ -239,6 +278,28 @@ func (t *Table) Clone() *Table {
 		Data:     data,
 		Headers:  maps.Clone(t.Headers),
 	}
+}
+
+func (t *Table) applyPermutation(permFn func(ixs []int)) {
+	ixs := make([]int, t.RowCount)
+	for ix := range t.RowCount {
+		ixs[ix] = ix
+	}
+
+	permFn(ixs)
+
+	sorted := make(map[string][]any, len(t.Columns))
+	for _, col := range t.Columns {
+		sorted[col] = make([]any, t.RowCount)
+	}
+
+	for i, ix := range ixs {
+		for _, col := range t.Columns {
+			sorted[col][i] = t.Data[col][ix]
+		}
+	}
+
+	t.Data = sorted
 }
 
 // add stores the values of the n-th column. The name must be unique ignoring case.

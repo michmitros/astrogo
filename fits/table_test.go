@@ -1,6 +1,7 @@
 package fits
 
 import (
+	"cmp"
 	"encoding/binary"
 	"maps"
 	"math"
@@ -1118,6 +1119,250 @@ func TestTableMap(t *testing.T) {
 	}
 }
 
+func TestTableSort(t *testing.T) {
+	tests := map[string]struct {
+		tbl   *Table
+		cmpFn func(a, b Row) int
+		want  *Table
+	}{
+		"ascending by int column moves whole rows": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(3), "c"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+			cmpFn: func(a, b Row) int { return cmpInt64(a["A"], b["A"]) },
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+		},
+		"descending by int column": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(3), "c"},
+				[]any{int64(2), "b"},
+			),
+			cmpFn: func(a, b Row) int { return cmpInt64(b["A"], a["A"]) },
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(3), "c"},
+				[]any{int64(2), "b"},
+				[]any{int64(1), "a"},
+			),
+		},
+		"by string column": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "pear"},
+				[]any{int64(2), "apple"},
+				[]any{int64(3), "fig"},
+			),
+			cmpFn: func(a, b Row) int { return cmpString(a["B"], b["B"]) },
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "apple"},
+				[]any{int64(3), "fig"},
+				[]any{int64(1), "pear"},
+			),
+		},
+		"ties keep original order": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "a"},
+				[]any{int64(1), "b"},
+				[]any{int64(2), "c"},
+				[]any{int64(1), "d"},
+			),
+			cmpFn: func(a, b Row) int { return cmpInt64(a["A"], b["A"]) },
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "b"},
+				[]any{int64(1), "d"},
+				[]any{int64(2), "a"},
+				[]any{int64(2), "c"},
+			),
+		},
+		"sorts by several columns": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "b"},
+				[]any{int64(1), "z"},
+				[]any{int64(2), "a"},
+				[]any{int64(1), "a"},
+			),
+			cmpFn: func(a, b Row) int {
+				if c := cmpInt64(a["A"], b["A"]); c != 0 {
+					return c
+				}
+
+				return cmpString(a["B"], b["B"])
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(1), "z"},
+				[]any{int64(2), "a"},
+				[]any{int64(2), "b"},
+			),
+		},
+		"single row stays unchanged": {
+			tbl: newTestTable([]string{"A"},
+				[]any{int64(1)},
+			),
+			cmpFn: func(a, b Row) int { return cmpInt64(a["A"], b["A"]) },
+			want: newTestTable([]string{"A"},
+				[]any{int64(1)},
+			),
+		},
+		"table without rows stays empty": {
+			tbl:   newTestTable([]string{"A", "B"}),
+			cmpFn: func(a, b Row) int { return cmpInt64(a["A"], b["A"]) },
+			want:  newTestTable([]string{"A", "B"}),
+		},
+		"nil cmpFn does nothing": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(3), "c"},
+				[]any{int64(1), "a"},
+			),
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(3), "c"},
+				[]any{int64(1), "a"},
+			),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tt.tbl.Sort(tt.cmpFn)
+			wantSameTable(t, tt.tbl, tt.want)
+		})
+	}
+}
+
+func TestTableSortColumn(t *testing.T) {
+	tests := map[string]struct {
+		tbl    *Table
+		column string
+		cmpFn  func(a, b any) int
+		want   *Table
+	}{
+		"ascending by int column moves whole rows": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(3), "c"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+			),
+			column: "A",
+			cmpFn:  cmpInt64,
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(2), "b"},
+				[]any{int64(3), "c"},
+			),
+		},
+		"descending by int column": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "a"},
+				[]any{int64(3), "c"},
+				[]any{int64(2), "b"},
+			),
+			column: "A",
+			cmpFn:  func(a, b any) int { return cmpInt64(b, a) },
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(3), "c"},
+				[]any{int64(2), "b"},
+				[]any{int64(1), "a"},
+			),
+		},
+		"by string column sorts the other columns too": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "pear"},
+				[]any{int64(2), "apple"},
+				[]any{int64(3), "fig"},
+			),
+			column: "B",
+			cmpFn:  cmpString,
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "apple"},
+				[]any{int64(3), "fig"},
+				[]any{int64(1), "pear"},
+			),
+		},
+		"ties keep original order": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "a"},
+				[]any{int64(1), "b"},
+				[]any{int64(2), "c"},
+				[]any{int64(1), "d"},
+			),
+			column: "A",
+			cmpFn:  cmpInt64,
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(1), "b"},
+				[]any{int64(1), "d"},
+				[]any{int64(2), "a"},
+				[]any{int64(2), "c"},
+			),
+		},
+		"nil values are passed to cmpFn": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "x"},
+				[]any{nil, "n"},
+				[]any{int64(1), "y"},
+			),
+			column: "A",
+			cmpFn: func(a, b any) int {
+				switch {
+				case a == nil && b == nil:
+					return 0
+				case a == nil:
+					return -1
+				case b == nil:
+					return 1
+				}
+
+				return cmpInt64(a, b)
+			},
+			want: newTestTable([]string{"A", "B"},
+				[]any{nil, "n"},
+				[]any{int64(1), "y"},
+				[]any{int64(2), "x"},
+			),
+		},
+		"table without rows stays empty": {
+			tbl:    newTestTable([]string{"A", "B"}),
+			column: "A",
+			cmpFn:  cmpInt64,
+			want:   newTestTable([]string{"A", "B"}),
+		},
+		"missing column does nothing": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "b"},
+				[]any{int64(1), "a"},
+			),
+			column: "Z",
+			cmpFn:  cmpInt64,
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "b"},
+				[]any{int64(1), "a"},
+			),
+		},
+		"nil cmpFn does nothing": {
+			tbl: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "b"},
+				[]any{int64(1), "a"},
+			),
+			column: "A",
+			want: newTestTable([]string{"A", "B"},
+				[]any{int64(2), "b"},
+				[]any{int64(1), "a"},
+			),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			tt.tbl.SortColumn(tt.column, tt.cmpFn)
+			wantSameTable(t, tt.tbl, tt.want)
+		})
+	}
+}
+
 func TestTableDeleteColumn(t *testing.T) {
 	tests := map[string]struct {
 		tbl    *Table
@@ -1631,4 +1876,12 @@ func wantAnyColumn(t *testing.T, tbl *Table, name string, want []any) {
 			)
 		}
 	}
+}
+
+func cmpInt64(a, b any) int {
+	return cmp.Compare(a.(int64), b.(int64))
+}
+
+func cmpString(a, b any) int {
+	return cmp.Compare(a.(string), b.(string))
 }
